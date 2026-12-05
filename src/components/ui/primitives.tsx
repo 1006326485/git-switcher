@@ -27,18 +27,34 @@ export const toastExitAnimation = "animate-[toastOut_160ms_ease-out_forwards]";
 // List/filter entrances (scheme B): one-shot rise, staggered ≤8 × 14ms via
 // inline animation-delay. Never on virtualized rows or polling remounts.
 export const listItemAnimation = "animate-[itemIn_180ms_var(--ease-out-soft)_backwards]";
-// Card view: the expanded card takes the whole grid row. Its GitOps body
-// unfolds in place while the card itself slides in from the side it sits on.
-export const expandBodyAnimation = "animate-[cardExpandIn_300ms_var(--ease-spring)]";
-export const cardExpandInFromLeft = "animate-[cardExpandInFromLeft_300ms_var(--ease-spring)]";
-export const cardExpandInFromRight = "animate-[cardExpandInFromRight_300ms_var(--ease-spring)]";
-// Collapse mirror of expandBodyAnimation. `forwards` pins the folded 0fr until
-// the exiting subtree actually unmounts one animation cycle later.
-export const expandBodyExitAnimation = "animate-[cardExpandOut_300ms_var(--ease-spring)_forwards]";
+// Card view: the expanded card takes the whole grid row and its GitOps body
+// unfolds in place. Expand and fold share one curve and near-equal durations
+// (--ease-unified), so opening and closing read as the same gesture. The card
+// itself carries no entrance animation: it already moves with the view
+// transition, and a transform on a view-transition-named element fights the
+// snapshot instead of adding to it.
+export const expandBodyAnimation = "animate-[cardExpandIn_260ms_var(--ease-unified)]";
+// Collapse mirror of expandBodyAnimation, a touch quicker so closing feels
+// responsive. `forwards` pins the folded 0fr until the exiting subtree
+// actually unmounts one animation cycle later.
+export const expandBodyExitAnimation = "animate-[cardExpandOut_240ms_var(--ease-unified)_forwards]";
 
-// Must stay in sync with the 300ms baked into the card-expand class strings
-// above — Tailwind needs the literal class name, so it cannot interpolate it.
-export const CARD_EXPAND_MS = 300;
+// Fallback path only (no view transitions): the unfolded body also fades in,
+// because there is no browser tween to carry the card into place. Deliberately
+// the same class string as expandBodyAnimation — identical keyframes on the
+// same clock, and a shared constant cannot drift from it.
+export const cardExpandInAnimation = expandBodyAnimation;
+
+// Must stay in sync with the durations baked into the card-expand class
+// strings: 260ms expand, 240ms fold. Tailwind needs the literal class name,
+// so it cannot interpolate them.
+export const CARD_EXPAND_MS = 260;
+export const CARD_FOLD_MS = 240;
+// How long past the end of the fold the panel waits before deciding the
+// `animationend` will never arrive. A real fold always reports first; this only
+// exists so a background tab (where animations may not tick) cannot leave the
+// card stuck in its row.
+export const CARD_FOLD_STALL_MS = 120;
 
 /** True when the OS asked us to cut motion; exit windows then collapse to zero. */
 export function prefersReducedMotion() {
@@ -53,13 +69,17 @@ export function prefersReducedMotion() {
  * Keeps an exiting subtree mounted for one animation cycle after `open` turns
  * false, so its CSS exit animation has something to animate.
  *
- * Returns `present` (still render the subtree) and `closing` (it is on its way
- * out, so swap the entrance class for the matching exit one). Re-opening inside
- * the window cancels the pending unmount, so a double-click never flashes.
+ * Returns `present` (still render the subtree), `closing` (it is on its way
+ * out, so swap the entrance class for the matching exit one) and a
+ * `closingRef` that always holds the current flag, so an effect can wait for
+ * the fold to end without depending on it. Re-opening inside the window
+ * cancels the pending unmount, so a double-click never flashes.
  */
-export function usePresence(open: boolean, duration = CARD_EXPAND_MS) {
+export function usePresence(open: boolean, duration = CARD_FOLD_MS) {
   const [present, setPresent] = useState(open);
   const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
+  closingRef.current = closing;
 
   // Sync-mount on open: flipping `present` during render (not in an effect)
   // keeps the portal in the SAME commit as the `open` change, so effects that
@@ -92,7 +112,7 @@ export function usePresence(open: boolean, duration = CARD_EXPAND_MS) {
     return () => window.clearTimeout(timer);
   }, [open, present, duration]);
 
-  return { present, closing };
+  return { present, closing, closingRef };
 }
 
 // ── Disclosure (inline collapsible section) ─────────────────────────────
@@ -126,11 +146,19 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   ariaLabel,
+  fill = false,
+  showLabels = false,
 }: {
   options: { value: T; icon: string; label: string; labelKey?: string }[];
   value: T;
   onChange: (v: T) => void;
   ariaLabel: string;
+  /** Stretch the control to the full row and let every segment share the
+   * width equally (used in the compact More menu, where it replaces rows). */
+  fill?: boolean;
+  /** Render the option's `label` under its icon (still no separate text row);
+   * used when the glyph alone is ambiguous, e.g. view modes. */
+  showLabels?: boolean;
 }) {
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -152,7 +180,7 @@ export function SegmentedControl<T extends string>({
 
   return (
     <div
-      className="flex items-center bg-gray-100 dark:bg-gray-800 rounded-lg p-0.5"
+      className={`flex items-center bg-gray-100 dark:bg-gray-800 rounded-lg p-0.5 ${fill ? "w-full" : ""}`}
       role="radiogroup"
       aria-label={ariaLabel}
       aria-orientation="horizontal"
@@ -170,13 +198,24 @@ export function SegmentedControl<T extends string>({
           // Selected option lifts 1px into its white pill (spring 200ms) so
           // the segment switch reads as a press-settle, not a color snap.
           // transition-all survives the global theme rule via @layer base.
-          className={`press px-2 py-1 rounded-md text-sm transition-all duration-200 active:scale-[0.95] ${
+          className={`press px-2 rounded-md text-sm transition-all duration-200 ${
+            fill ? "flex-1 " : ""
+          }${
+            showLabels
+              ? "flex flex-col items-center justify-center gap-0.5 py-1.5"
+              : "flex items-center justify-center py-1"
+          } ${
             value === opt.value
               ? "bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 shadow-sm -translate-y-px"
               : "text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 hover:-translate-y-px"
           }`}
         >
-          {opt.icon}
+          <span aria-hidden="true" className="leading-none">
+            {opt.icon}
+          </span>
+          {showLabels && (
+            <span className="text-[10px] leading-none whitespace-nowrap">{opt.label}</span>
+          )}
         </button>
       ))}
     </div>
@@ -420,7 +459,7 @@ export const MenuItem = memo(function MenuItem({
       aria-checked={selected}
       disabled={disabled}
       onClick={onClick}
-      className={`press w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-all active:scale-[0.99] ${
+      className={`press w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 ${
         danger
           ? "hover:bg-red-50 dark:hover:bg-red-900/20 text-red-600 dark:text-red-400"
           : "hover:bg-gray-50 dark:hover:bg-gray-700/50 text-gray-700 dark:text-gray-300"
@@ -458,6 +497,7 @@ export const MODAL_WIDTHS = {
   md: "max-w-md",
   lg: "max-w-lg",
   xl: "max-w-2xl",
+  "2xl": "max-w-4xl",
 } as const;
 
 export const Modal = memo(function Modal({
@@ -641,7 +681,7 @@ export function Tabs<T extends string>({
           // switch reads as a lift, not a color snap. Border color rides the
           // same timing via transition-[border-color,...] — transform/opacity
           // now survive the global theme rule thanks to the @layer base fix.
-          className={`press shrink-0 whitespace-nowrap px-4 py-2 text-sm font-medium border-b-2 transition-[border-color,color,transform,opacity] duration-200 active:scale-[0.98] ${
+          className={`press shrink-0 whitespace-nowrap px-4 py-2 text-sm font-medium border-b-2 transition-[border-color,color,transform,opacity] duration-200 ${
             active === tab.value
               ? "border-blue-500 text-blue-600 dark:text-blue-400 opacity-100"
               : "border-transparent text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 opacity-80 hover:opacity-100 hover:-translate-y-px"
@@ -849,19 +889,80 @@ export const PrimaryButton = memo(function PrimaryButton({
 }) {
   const variants = {
     primary:
-      "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-sm shadow-blue-600/20 active:scale-[0.98]",
+      "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-sm shadow-blue-600/20",
     secondary:
-      "bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 border border-[var(--border-color)] hover:bg-gray-200 dark:hover:bg-gray-600 active:scale-[0.98]",
+      "bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 border border-[var(--border-color)] hover:bg-gray-200 dark:hover:bg-gray-600",
     danger:
-      "bg-red-600 hover:bg-red-700 text-white shadow-sm shadow-red-600/20 active:scale-[0.98]",
+      "bg-red-600 hover:bg-red-700 text-white shadow-sm shadow-red-600/20",
   };
 
   return (
     <button
       onClick={onClick}
       disabled={disabled}
-      className={`press h-8 px-3 rounded-lg text-sm font-medium transition-all flex items-center gap-1.5 disabled:bg-gray-400 disabled:shadow-none disabled:active:scale-100 ${variants[variant]}`}
+      className={`press h-8 px-3 rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5 disabled:bg-gray-400 disabled:shadow-none ${variants[variant]}`}
     >
+      {children}
+    </button>
+  );
+});
+
+/**
+ * A macOS-styled push button for panels that adopted the `mac-*` control layer
+ * (see src/styles/macos.css). Same visual contract as the panel-local buttons
+ * in GitOpsPanel: no press motion, only a surface-colour step.
+ *
+ * `destructiveFill` is the red filled button — the one place a destructive
+ * action is allowed to be loud, inside a confirmation where the user has
+ * already read what it does.
+ */
+export const Button = memo(function Button({
+  children,
+  onClick,
+  disabled,
+  title,
+  className = "",
+  size = "md",
+  variant = "default",
+  destructive = false,
+  active = false,
+  icon,
+  ...aria
+}: {
+  children?: React.ReactNode;
+  onClick?: () => void;
+  disabled?: boolean;
+  title?: string;
+  className?: string;
+  size?: "sm" | "md";
+  variant?: "default" | "accent" | "destructiveFill";
+  destructive?: boolean;
+  active?: boolean;
+  icon?: React.ReactNode;
+  "aria-label"?: string;
+  "aria-expanded"?: boolean;
+  "aria-busy"?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      className={[
+        "mac-btn",
+        size === "sm" ? "!h-[20px] !px-2 !text-[11px]" : "",
+        variant === "accent" ? "mac-btn--accent" : "",
+        variant === "destructiveFill" ? "mac-btn--danger" : "",
+        destructive ? "mac-btn--destructive" : "",
+        active ? "is-on" : "",
+        className,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      {...aria}
+    >
+      {icon}
       {children}
     </button>
   );
@@ -895,7 +996,7 @@ export const IconButton = memo(function IconButton({
       disabled={disabled}
       title={title}
       aria-label={title}
-      className={`press p-1.5 rounded-lg text-gray-500 dark:text-gray-400 transition-all disabled:opacity-50 active:scale-[0.95] ${hover[hoverColor]}`}
+      className={`press p-1.5 rounded-lg text-gray-500 dark:text-gray-400 transition-colors disabled:opacity-50 ${hover[hoverColor]}`}
     >
       {children}
     </button>

@@ -152,17 +152,23 @@ export const AiReviewDialog = memo(function AiReviewDialog({
 
       const res = await api.aiReviewStreaming(projectPath, baseBranch, headBranch);
       if (mountedRef.current) {
+        // Clear `isStreaming` and `loading` in the same commit as the result:
+        // the result block renders only when `!isStreaming`, and the progress
+        // screen only leaves once `loading` is false. Clearing `loading` later
+        // (e.g. in `finally`) leaves "Analyzing…" painted over the finished
+        // review, so the content the user asked for never appears.
         setResult(res);
         setIsStreaming(false);
+        setLoading(false);
         onSuccess(t("aiReview.complete"));
       }
     } catch (e) {
       if (mountedRef.current) {
         onError(errorMessage(e) || t("aiReview.failed"));
         setIsStreaming(false);
+        setLoading(false);
       }
     } finally {
-      if (mountedRef.current) setLoading(false);
       if (unlistenRef.current) {
         unlistenRef.current();
         unlistenRef.current = null;
@@ -310,10 +316,18 @@ export const AiReviewDialog = memo(function AiReviewDialog({
                 </span>
               </div>
 
-              {/* Markdown content */}
-              <div className="max-h-[60vh] overflow-y-auto pr-1">
-                <MarkdownViewer content={result.summary} />
-              </div>
+              {/* Markdown content. An empty summary (older rows saved before
+                  blank responses were rejected) must say so: a blank area and
+                  a finished spinner look identical to "still working". */}
+              {result.summary.trim() ? (
+                <div className="max-h-[60vh] overflow-y-auto pr-1">
+                  <MarkdownViewer content={result.summary} />
+                </div>
+              ) : (
+                <p className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">
+                  {t("aiReview.emptyResultDesc")}
+                </p>
+              )}
             </div>
           )}
         </div>

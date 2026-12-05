@@ -235,7 +235,10 @@ export function useProjects(toast?: ToastApi, activeGroup?: string | null) {
               b.is_current === d.branches[i]?.is_current &&
               b.is_remote === d.branches[i]?.is_remote &&
               b.is_merged === d.branches[i]?.is_merged &&
-              b.is_tag === d.branches[i]?.is_tag
+              b.is_tag === d.branches[i]?.is_tag &&
+              // Tip recency drives the picker's ordering; a branch that just
+              // gained a commit must be re-rendered even if its identity held.
+              b.last_commit_timestamp === d.branches[i]?.last_commit_timestamp
           );
         if (old && old.current_branch === d.current_branch
           && old.status.modified === d.status.modified

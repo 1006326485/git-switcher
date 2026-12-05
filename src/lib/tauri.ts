@@ -51,6 +51,7 @@ import type {
   DestructiveOpKind,
   DestructiveOpRecord,
   PreOpSnapshot,
+  TaskSnapshot,
 } from "./types";
 import type { TerminalSessionState } from "./terminalTabs";
 
@@ -607,6 +608,16 @@ export async function terminalList(): Promise<TerminalSessionState[]> {
   return invoke("terminal_list");
 }
 
+/** The tab currently in front, shared by every window (`null` before any selection). */
+export async function terminalGetActive(): Promise<string | null> {
+  return invoke("terminal_get_active");
+}
+
+/** Reports this window's active tab so the backend can broadcast it to the others. */
+export async function terminalSetActive(id: string): Promise<void> {
+  return invoke("terminal_set_active", { id });
+}
+
 /** Persists the shared tab order (drag-reorder) for every window. */
 export async function terminalReorder(orderedIds: string[]): Promise<void> {
   return invoke("terminal_reorder", { orderedIds });
@@ -631,6 +642,11 @@ export async function terminalClose(id: string): Promise<void> {
 
 export async function terminalWindowDismiss(): Promise<void> {
   return invoke("terminal_window_dismiss");
+}
+
+/** Chrome-style resource snapshot for the in-app task manager. */
+export async function taskManagerSnapshot(): Promise<TaskSnapshot> {
+  return invoke("task_manager_snapshot");
 }
 
 export async function listProjectScripts(path: string): Promise<ProjectScript[]> {
@@ -934,6 +950,20 @@ export function onDragDropResult(callback: (result: DragDropResult) => void): Pr
   });
 }
 
+// ── Live project changes (filesystem watcher) ──────────────────────────
+// Emitted by the Rust `ProjectWatcher` (services/watcher.rs) a few hundred ms
+// after external git activity (stash / commit / checkout / merge / …) touches a
+// repository, carrying the paths of the projects that changed.
+export interface ProjectsChangedPayload {
+  paths: string[];
+}
+
+export function onProjectsChanged(callback: (paths: string[]) => void): Promise<() => void> {
+  return listen<ProjectsChangedPayload>("projects-changed", (e) => {
+    callback(e.payload?.paths ?? []);
+  });
+}
+
 // ── Destructive operation policy ───────────────────────────────────────
 
 export async function getOperationPreview(operation: string, targets: OperationTarget[]): Promise<OperationPreview> {
@@ -960,6 +990,10 @@ export async function updateTaskWorkspace(id: string, input: UpdateTaskWorkspace
 
 export async function archiveTaskWorkspace(id: string): Promise<void> {
   return invoke("archive_task_workspace", { id });
+}
+
+export async function unarchiveTaskWorkspace(id: string): Promise<void> {
+  return invoke("unarchive_task_workspace", { id });
 }
 
 export async function addTaskWorkspaceProject(workspaceId: string, projectId: string): Promise<TaskWorkspaceDetail> {

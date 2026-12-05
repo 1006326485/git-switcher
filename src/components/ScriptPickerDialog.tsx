@@ -174,7 +174,7 @@ export const ScriptPickerDialog = memo(function ScriptPickerDialog({
           <SearchIcon size={14} />
           <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{t("scriptPicker.title")}</h2>
           <span className="text-xs text-gray-400 truncate flex-1">
-            {targets ? t("scriptPicker.runOn_one", { count: targets.length }) : projectTitle}
+            {targets ? t("scriptPicker.runOn", { count: targets.length }) : projectTitle}
           </span>
           <button
             type="button"

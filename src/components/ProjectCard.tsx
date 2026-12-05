@@ -29,11 +29,32 @@ interface ProjectCardProps {
    * back before the body has finished collapsing.
    */
   gitOpsClosing?: boolean;
+  /**
+   * How the GitOps body enters while this card is open (see ProjectGrid):
+   * "manual" unfolds it as it fades in; "instant" skips the fade and opens on
+   * the first committed frame.
+   */
+  gitOpsEnter?: "manual" | "instant";
+  /**
+   * Whether the panel may unfold now. False keeps the body mounted but folded
+   * at 0fr, which is what the grid asks for while the card is still taking the
+   * row; the unfold then runs after that reflow has landed. Unset means "no
+   * staging": the body follows `gitOpsOpen` on its own (list/compact views).
+   */
+  gitOpsBodyOpen?: boolean;
+  /**
+   * Render the GitOps body already open (no unfold of its own) — used while
+   * the grid morphs the card's box with FLIP, so the body is revealed by the
+   * growing card instead of a competing keyframe.
+   */
+  gitOpsBodyInstant?: boolean;
+  /** The body finished folding shut, so the card may shrink back. */
+  onGitOpsBodyFolded?: () => void;
   /** Toggle handler paired with `gitOpsOpen`. */
   onToggleGitOps?: () => void;
 }
 
-export const ProjectCard = memo(function ProjectCard({ detail, sortable, projectIndex, isFocused, gitOpsOpen, gitOpsClosing, onToggleGitOps }: ProjectCardProps) {
+export const ProjectCard = memo(function ProjectCard({ detail, sortable, projectIndex, isFocused, gitOpsOpen, gitOpsClosing, gitOpsEnter, gitOpsBodyOpen, gitOpsBodyInstant, onGitOpsBodyFolded, onToggleGitOps }: ProjectCardProps) {
   const { t } = useTranslation();
   const { onSuccess, onError, onInfo } = useProjectActions();
   const nameRef = useRef<HTMLHeadingElement>(null);
@@ -101,7 +122,7 @@ export const ProjectCard = memo(function ProjectCard({ detail, sortable, project
               status.behind > 0 ? t("card.rowAriaBehind", { count: status.behind }) : "",
               status.ahead > 0 ? t("card.rowAriaAhead", { count: status.ahead }) : "",
             ].join("")}
-            className={`press bg-[var(--surface-1)] rounded-xl border border-[var(--border-color)] shadow-sm dark:shadow-none dark:ring-1 dark:ring-white/5 hover:shadow-md dark:hover:ring-white/10 hover:-translate-y-px transition-all active:scale-[0.995] relative overflow-hidden ${isDragging ? "z-50 shadow-lg dark:ring-2 dark:ring-[var(--accent)]/30 ring-2 ring-[var(--accent)]/20" : ""} ${isFocused ? "ring-2 ring-blue-500 dark:ring-blue-400" : ""}`}
+            className={`bg-[var(--surface-1)] rounded-xl border border-[var(--border-color)] shadow-sm dark:shadow-none dark:ring-1 dark:ring-white/5 hover:shadow-md dark:hover:ring-white/10 transition-[box-shadow,border-color] duration-150 relative overflow-hidden ${isDragging ? "z-50 shadow-lg dark:ring-2 dark:ring-[var(--accent)]/30 ring-2 ring-[var(--accent)]/20" : ""} ${isFocused ? "ring-2 ring-blue-500 dark:ring-blue-400" : ""}`}
           >
             {/* Color stripe */}
             {project.color && (() => {
@@ -215,6 +236,10 @@ export const ProjectCard = memo(function ProjectCard({ detail, sortable, project
               onError={onError}
               onInfo={onInfo}
               open={gitOpsOpen}
+              expandEnter={gitOpsEnter}
+              bodyOpen={gitOpsBodyOpen}
+              bodyInstant={gitOpsBodyInstant}
+              onBodyFolded={onGitOpsBodyFolded}
               onToggle={onToggleGitOps}
               columns
             />
@@ -229,7 +254,7 @@ export const ProjectCard = memo(function ProjectCard({ detail, sortable, project
             )}
 
             {/* Hover tooltip */}
-            <HoverTooltip anchorRef={cardRef} visible={hovering}>
+            <HoverTooltip anchorRef={cardRef} visible={hovering} showDelay={1000}>
               {project.description && (
                 <div style={{ marginBottom: 6, color: "#d1d5db" }}>{project.description}</div>
               )}

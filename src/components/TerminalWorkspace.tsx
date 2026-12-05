@@ -1453,7 +1453,7 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
                           onMouseEnter={() => preloadQuickItems(cwd)}
                           onFocus={() => preloadQuickItems(cwd)}
                           title={cwd || title}
-                          className={`group relative flex items-center gap-1.5 rounded-md px-2 py-1.5 cursor-grab active:cursor-grabbing transition-all duration-200 hover:translate-x-0.5 active:scale-[0.98] ${
+                          className={`group relative flex items-center gap-1.5 rounded-md px-2 py-1.5 cursor-grab active:cursor-grabbing transition-all duration-200 hover:translate-x-0.5 ${
                             isDragging
                               ? "bg-[var(--surface-1)] shadow-lg ring-1 ring-[var(--accent)]/30"
                               : isActive
@@ -1504,7 +1504,7 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
                             hidden={items !== undefined && items.length === 0}
                             hoverOnly
                             className="shrink-0 w-5 h-5 inline-flex items-center justify-center"
-                            triggerClassName="press w-5 h-5 inline-flex items-center justify-center rounded text-gray-400 hover:text-emerald-500 hover:bg-gray-200 dark:hover:bg-gray-700 transition-all active:scale-90"
+                            triggerClassName="press w-5 h-5 inline-flex items-center justify-center rounded text-gray-400 hover:text-emerald-500 hover:bg-gray-200 dark:hover:bg-gray-700 transition-all"
                           />
                           <span className={`text-[10px] tabular-nums shrink-0 min-w-6 px-[7px] py-px rounded-full text-center ${
                             isActive
@@ -1671,7 +1671,7 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
                               tabHoverRef.current = null;
                               setTabHoverId(null);
                             }}
-                            className={`group relative z-[1] flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs shrink-0 w-[var(--term-tab-width)] cursor-grab active:cursor-grabbing transition-all duration-200 hover:-translate-y-px active:scale-[0.98] ${
+                            className={`group relative z-[1] flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs shrink-0 w-[var(--term-tab-width)] cursor-grab active:cursor-grabbing transition-all duration-200 hover:-translate-y-px ${
                               newTabIds.current.delete(s.id) ? "term-tab-new" : ""
                             }${
                               tabSquish && tabSquish.id === s.id ? ` term-tab-squish tab-squish-${tabSquish.tick}` : ""

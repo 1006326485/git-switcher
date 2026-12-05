@@ -13,8 +13,6 @@ export type ActionId =
   | "toggleTerminal"
   | "viewCard"
   | "viewList"
-  | "viewCompact"
-  | "viewTable"
   | "viewDashboard"
   | "fetchAll"
   | "openSettings"

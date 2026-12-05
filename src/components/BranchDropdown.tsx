@@ -35,16 +35,32 @@ export const BranchDropdown = memo(function BranchDropdown({
   } = useDropdownPortal({ minWidth: 280 });
 
   const flatItems = useMemo(() => {
-    const filtered = filterByFuzzy(branches, parseFuzzyQuery(search), (b) => [b.name]);
-    // The checked-out branch leads the Local group: opening the picker must
-    // answer "where am I?" before "what else is there?". The backend sorts
-    // branches alphabetically, so without this the current branch sits
-    // wherever its name happens to fall.
-    const local = filtered
-      .filter((b) => !b.is_remote && !b.is_tag)
-      .sort((a, b) => Number(b.is_current) - Number(a.is_current));
+    const query = parseFuzzyQuery(search);
+    const filtered = filterByFuzzy(branches, query, (b) => [b.name]);
+    // Recency first: people switch between the branches they touched lately,
+    // so the default picker leads with the most recently committed ref instead
+    // of an alphabetical order that buries active work. Name is the tie-break
+    // (and the sole order when timestamps are absent, as in older mocks).
+    // While searching we keep the fuzzy relevance order — the query, not the
+    // clock, decides what belongs at the top.
+    const byRecency = (a: BranchInfo, b: BranchInfo) => {
+      const ta = a.last_commit_timestamp ?? 0;
+      const tb = b.last_commit_timestamp ?? 0;
+      if (ta !== tb) return tb - ta;
+      return a.name.localeCompare(b.name);
+    };
+    // The checked-out branch still leads the Local group: opening the picker
+    // must answer "where am I?" before "what else is there?". (The backend
+    // sorts alphabetically, hence the re-sort below.)
+    const local = filtered.filter((b) => !b.is_remote && !b.is_tag);
+    if (query.terms.length === 0) local.sort(byRecency);
+    local.sort((a, b) => Number(b.is_current) - Number(a.is_current));
     const remote = filtered.filter((b) => b.is_remote);
     const tags = filtered.filter((b) => b.is_tag);
+    if (query.terms.length === 0) {
+      remote.sort(byRecency);
+      tags.sort(byRecency);
+    }
     const items: { type: "header" | "branch"; label?: string; branch?: BranchInfo }[] = [];
     if (local.length > 0) {
       items.push({ type: "header", label: t("branchMenu.local") });

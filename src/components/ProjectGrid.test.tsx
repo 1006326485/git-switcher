@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectDetail } from "../lib/types";
 import { ProjectGrid } from "./ProjectGrid";
 import { ProjectProvider, type ProjectActions } from "../context/ProjectContext";
-import { CARD_EXPAND_MS } from "./ui/primitives";
 
 // The grid's card-view layout is the unit under test; the card is stubbed so
 // its Tauri-dependent internals don't need mocking here. ProjectGrid wraps
@@ -14,19 +13,30 @@ vi.mock("./ProjectCard", () => ({
     detail,
     gitOpsOpen,
     gitOpsClosing,
+    gitOpsBodyOpen,
+    onGitOpsBodyFolded,
     onToggleGitOps,
   }: {
     detail: ProjectDetail;
     gitOpsOpen?: boolean;
     gitOpsClosing?: boolean;
+    gitOpsBodyOpen?: boolean;
+    onGitOpsBodyFolded?: () => void;
     onToggleGitOps?: () => void;
   }) => (
     <div
       data-testid={`card-${detail.project.id}`}
       data-open={gitOpsOpen ? "1" : "0"}
       data-closing={gitOpsClosing ? "1" : "0"}
+      // Staging lives in three values: "" = the grid is not staging (body
+      // follows `open`), "0" = mounted but held folded, "1" = may unfold.
+      data-body={gitOpsBodyOpen === undefined ? "" : gitOpsBodyOpen ? "1" : "0"}
     >
       <button aria-label={`toggle-${detail.project.id}`} onClick={onToggleGitOps} />
+      <button
+        aria-label={`folded-${detail.project.id}`}
+        onClick={() => onGitOpsBodyFolded?.()}
+      />
     </div>
   ),
 }));
@@ -96,6 +106,11 @@ function slot(id: string) {
   return screen.getByTestId(`card-${id}`).parentElement as HTMLElement;
 }
 
+/** CSS orders of the given ids, in the order they were listed. */
+function sortOrder(ids: string[]) {
+  return ids.map((id) => orderOf(id));
+}
+
 /**
  * Grid order in effect for a card: its CSS `order` when the layout moved it,
  * otherwise its DOM index (ProjectGrid only writes `order` when it differs).
@@ -110,12 +125,50 @@ function expand(id: string) {
   fireEvent.click(screen.getByLabelText(`toggle-${id}`));
 }
 
+/**
+ * Expanding and collapsing both go through a view transition when the browser
+ * has one, so the layout expectations below assume the smooth path. jsdom has
+ * no startViewTransition; this stub runs the update synchronously and counts
+ * calls. The fallback path is exercised by tests that delete it again.
+ */
+function installViewTransition() {
+  const pending: Array<() => void> = [];
+  const startViewTransition = vi.fn((update: () => void) => {
+    update();
+    return {
+      finished: new Promise<void>((resolve) => {
+        pending.push(resolve);
+      }),
+    };
+  });
+  Object.defineProperty(document, "startViewTransition", {
+    configurable: true,
+    value: startViewTransition,
+  });
+  /**
+   * Lands the transitions started so far, oldest first. The grid chains phase
+   * two of an expand onto `finished`, so an expand is only complete once its
+   * transition has ended — every assertion about the unfolded state follows
+   * this call.
+   */
+  const land = async () => {
+    while (pending.length) {
+      const resolve = pending.shift()!;
+      await act(async () => {
+        resolve();
+      });
+    }
+  };
+  return Object.assign(startViewTransition, { land });
+}
+
 afterEach(() => {
   vi.useRealTimers();
   setViewportWidth(1024);
-  // jsdom has no startViewTransition, so the grid falls back to folding the
-  // panel in place. Tests that want the smooth path install their own stub.
   Reflect.deleteProperty(document, "startViewTransition");
+  Reflect.deleteProperty(Element.prototype, "animate");
+  // Reduced-motion tests install their own matchMedia and delete it again.
+  Reflect.deleteProperty(window, "matchMedia");
 });
 
 describe("ProjectGrid card view layout", () => {
@@ -131,14 +184,15 @@ describe("ProjectGrid card view layout", () => {
     expect(grid?.className).toContain("items-start");
   });
 
-  it("expands Git Operations into the trigger card itself — one row, one card, no side row", () => {
+  it("expands Git Operations into the trigger card itself — one row, one card, no side row", async () => {
+    installViewTransition();
     setViewportWidth(1400); // xl: three columns
     renderGrid();
 
     const grid = slot("a").parentElement!;
     expect(grid.querySelectorAll("[data-testid^='card-']")).toHaveLength(projects.length);
 
-    expand("b");
+    await act(async () => expand("b"));
 
     // Still exactly one card per project: the panel lives inside the card
     // rather than being appended as a separate full-width row beside it.
@@ -146,13 +200,18 @@ describe("ProjectGrid card view layout", () => {
     expect(slot("b").className).toContain("col-span-full");
     // The wrapper holds only the card — no extra child row.
     expect(slot("b").children).toHaveLength(1);
+    // The card opens and its body is open in the same commit — the card's
+    // own grow reveals the body, so there is no separate fold/unfold beat.
     expect(screen.getByTestId("card-b").dataset.open).toBe("1");
+    expect(screen.getByTestId("card-b").dataset.body).toBe("1");
     // Its neighbours keep their own height and are not expanded.
     expect(slot("a").className).not.toContain("col-span-full");
     expect(screen.getByTestId("card-a").dataset.open).toBe("0");
+    expect(screen.getByTestId("card-a").dataset.body).toBe("");
   });
 
   it("moves the expanded card to its row's start and pushes the row's other cards to the next rows", () => {
+    installViewTransition();
     setViewportWidth(1400); // three columns
     renderGrid();
 
@@ -169,6 +228,7 @@ describe("ProjectGrid card view layout", () => {
   });
 
   it("leaves order untouched when the expansion is already at its row's start", () => {
+    installViewTransition();
     setViewportWidth(1400); // three columns
     renderGrid();
 
@@ -182,103 +242,98 @@ describe("ProjectGrid card view layout", () => {
     expect(orderOf("d")).toBe(3);
   });
 
-  it("slides in from the left for left-half cards and from the right for right-half cards", () => {
-    setViewportWidth(1400); // xl: three columns
-    renderGrid();
+});
 
-    expand("a"); // column 0 → left
-    expect(slot("a").className).toContain("cardExpandInFromLeft");
-
-    expand("c"); // column 2 → right
-    expect(slot("c").className).toContain("cardExpandInFromRight");
-    expect(slot("a").className).not.toContain("cardExpandInFromLeft");
-  });
-
-  it("always resolves to the left in a single-column grid", () => {
-    setViewportWidth(600);
-    renderGrid();
-
-    expand("b"); // column 0 of 1 → left
-    expect(slot("b").className).toContain("cardExpandInFromLeft");
-    expect(slot("b").className).not.toContain("cardExpandInFromRight");
-  });
-
-  it("keeps the row occupied while the panel folds, then drops the span and the reordering", () => {
-    vi.useFakeTimers();
+describe("ProjectGrid card view expand/collapse", () => {
+  it("opens the card and its body in a single commit", async () => {
+    // One motion: the card takes the row and the body is already open; the
+    // card's FLIP grow reveals the body as its height opens. The old
+    // two-phase "wide but short, then tall" seam is gone.
     setViewportWidth(1400);
     renderGrid();
 
-    expand("b");
+    await act(async () => expand("b"));
+
     expect(slot("b").className).toContain("col-span-full");
-    expect(slot("a").style.order).toBe("1");
-
-    expand("b");
-    // The card no longer owns the panel (so GitOpsPanel switches to its exit
-    // animation) but still holds the row: collapsing it early would cut the
-    // body off before it has folded shut.
-    expect(screen.getByTestId("card-b").dataset.open).toBe("0");
-    expect(screen.getByTestId("card-b").dataset.closing).toBe("1");
-    expect(slot("b").className).toContain("col-span-full");
-    expect(slot("a").style.order).toBe("1");
-
-    act(() => vi.advanceTimersByTime(CARD_EXPAND_MS));
-
+    expect(orderOf("b")).toBe(0);
+    expect(screen.getByTestId("card-b").dataset.open).toBe("1");
+    expect(screen.getByTestId("card-b").dataset.body).toBe("1");
     expect(screen.getByTestId("card-b").dataset.closing).toBe("0");
-    expect(slot("b").className).not.toContain("col-span-full");
-    expect(slot("b").style.order).toBe("");
-    expect(slot("a").style.order).toBe("");
+    expect(screen.getByTestId("card-a").dataset.open).toBe("0");
+    expect(slot("a").className).not.toContain("col-span-full");
   });
 
-  it("hands the collapse reflow to a view transition when the browser supports one", () => {
-    // Smooth path: the row is released on the very first frame so the browser
-    // can interpolate between the two states — the card shrinking back and
-    // the displaced sibling sliding home. Nothing holds the layout open.
-    const startViewTransition = vi.fn((update: () => void) => {
-      update();
-      return { finished: Promise.resolve() };
-    });
-    Object.defineProperty(document, "startViewTransition", {
-      configurable: true,
-      value: startViewTransition,
-    });
-
+  it("collapses back in a single commit", async () => {
     setViewportWidth(1400);
     renderGrid();
 
-    expand("b");
-    expect(slot("b").className).toContain("col-span-full");
-    expect(slot("b").style.viewTransitionName).toBe("gitops-card-b");
+    await act(async () => expand("b"));
+    await act(async () => expand("b"));
 
-    expand("b");
-
-    // The update ran inside the transition, and the reflow landed immediately:
-    // no col-span-full, no reordering, no fold cycle left to wait out.
-    expect(startViewTransition).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("card-b").dataset.open).toBe("0");
-    expect(screen.getByTestId("card-b").dataset.closing).toBe("0");
     expect(slot("b").className).not.toContain("col-span-full");
-    // Names stay put on every card: that stable identity is what lets the
-    // browser interpolate each box back to its own slot rather than
-    // cross-fading the whole grid.
-    expect(slot("b").style.viewTransitionName).toBe("gitops-card-b");
-    expect(slot("a").style.viewTransitionName).toBe("gitops-card-a");
     expect(slot("b").style.order).toBe("");
     expect(slot("a").style.order).toBe("");
+    expect(screen.getByTestId("card-b").dataset.open).toBe("0");
   });
 
-  it("collapses without a transition wrapper when reduced motion is requested", () => {
-    // Reduced motion must not pay for a 320ms tween either: the grid falls
-    // back to the plain collapse and the row frees up after the fold.
-    vi.useFakeTimers();
-    const startViewTransition = vi.fn((update: () => void) => {
-      update();
-      return { finished: Promise.resolve() };
-    });
-    Object.defineProperty(document, "startViewTransition", {
+  it("switches cards in one pass — the new card takes the row and the old collapses", async () => {
+    setViewportWidth(1400);
+    renderGrid();
+
+    await act(async () => expand("b"));
+    await act(async () => expand("c"));
+
+    expect(slot("c").className).toContain("col-span-full");
+    expect(sortOrder(["c", "a", "b", "d"])).toEqual([0, 1, 2, 3]);
+    expect(screen.getByTestId("card-c").dataset.open).toBe("1");
+    expect(screen.getByTestId("card-b").dataset.open).toBe("0");
+  });
+});
+
+describe("ProjectGrid card view FLIP morph", () => {
+  it("drives the boxes with Element.animate and leaves no overlay behind", async () => {
+    // With WAAPI present the grid morphs by hand instead of a view transition.
+    const animate = vi.fn(() => ({ finished: Promise.resolve(), cancel: vi.fn() } as unknown as Animation));
+    Object.defineProperty(Element.prototype, "animate", {
       configurable: true,
-      value: startViewTransition,
+      writable: true,
+      value: animate,
     });
-    // jsdom ships no matchMedia, so install one reporting reduced motion.
+    setViewportWidth(1400);
+    renderGrid();
+
+    await act(async () => expand("b"));
+
+    expect(animate).toHaveBeenCalled();
+
+    // Let the finished promises settle; every clone overlay must be removed.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelectorAll("div[style*='z-index:80']").length).toBe(0);
+
+    Reflect.deleteProperty(Element.prototype, "animate");
+  });
+});
+
+describe("ProjectGrid card view fallback", () => {
+  it("opens in place without a view transition", async () => {
+    // Older WebKit: no staged reflow exists, so unfolding in the same frame
+    // is the whole animation rather than a half-finished choreography.
+    setViewportWidth(1400);
+    renderGrid();
+
+    await act(async () => expand("a"));
+
+    expect(screen.getByTestId("card-a").dataset.open).toBe("1");
+    expect(screen.getByTestId("card-a").dataset.body).toBe("1");
+    expect(slot("a").className).toContain("col-span-full");
+  });
+
+  it("collapses without a fold wait when reduced motion is requested", async () => {
+    // Reduced motion skips both phases: no transition, no fold to wait for.
+    const startViewTransition = installViewTransition();
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
       writable: true,
@@ -290,52 +345,11 @@ describe("ProjectGrid card view layout", () => {
     setViewportWidth(1400);
     renderGrid();
 
-    expand("b");
-    expand("b");
+    await act(async () => expand("b"));
+    await act(async () => expand("b"));
 
     expect(startViewTransition).not.toHaveBeenCalled();
-    expect(screen.getByTestId("card-b").dataset.closing).toBe("1");
-
-    Reflect.deleteProperty(window, "matchMedia");
-    act(() => vi.advanceTimersByTime(CARD_EXPAND_MS));
-
     expect(slot("b").className).not.toContain("col-span-full");
-  });
-
-  it("cancels the pending reflow when the panel is reopened mid-fold", () => {
-    vi.useFakeTimers();
-    setViewportWidth(1400);
-    renderGrid();
-
-    expand("b");
-    expand("b");
-    act(() => vi.advanceTimersByTime(CARD_EXPAND_MS / 2));
-    expand("b");
-    act(() => vi.advanceTimersByTime(CARD_EXPAND_MS));
-
-    expect(screen.getByTestId("card-b").dataset.open).toBe("1");
-    expect(screen.getByTestId("card-b").dataset.closing).toBe("0");
-    expect(slot("b").className).toContain("col-span-full");
-    expect(slot("a").style.order).toBe("1");
-  });
-
-  it("re-expands another card as the single expanded one", () => {
-    setViewportWidth(1400);
-    renderGrid();
-
-    expand("b"); // index 1 → row start 0
-    expand("c"); // index 2 → row start 0 as well
-
-    // Expanding another card supersedes b's fold instead of letting it run:
-    // b is back in its own slot immediately, so only c spans the row.
-    expect(screen.getByTestId("card-b").dataset.open).toBe("0");
-    expect(screen.getByTestId("card-b").dataset.closing).toBe("0");
-    expect(slot("b").className).not.toContain("col-span-full");
-    expect(slot("b").style.order).toBe("2");
-    expect(screen.getByTestId("card-c").dataset.open).toBe("1");
-    expect(slot("c").className).toContain("col-span-full");
-    expect(slot("c").style.order).toBe("0");
-    expect(slot("a").style.order).toBe("1");
   });
 });
 

@@ -1,4 +1,5 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Header } from "./Header";
 import * as api from "../lib/tauri";
@@ -74,7 +75,7 @@ const settings: AppSettings = {
 
 const noop = () => {};
 
-function renderHeader() {
+function renderHeader(overrides: Partial<ComponentProps<typeof Header>> = {}) {
   return render(
     <Header
       projectCount={1}
@@ -96,6 +97,7 @@ function renderHeader() {
       onBulkImport={noop}
       onSettings={noop}
       onTaskWorkspaces={noop}
+      onOpenTaskManager={noop}
       onToggleCommandPalette={noop}
       onToggleTerminal={noop}
       batchLoading={null}
@@ -119,6 +121,7 @@ function renderHeader() {
       needsAttention={0}
       onAttentionClick={noop}
       onOpenShortcutsHelp={noop}
+      {...overrides}
     />
   );
 }
@@ -192,5 +195,105 @@ describe("Header terminal hint", () => {
     await waitFor(() => expect(handlers.has("settings-changed")).toBe(true));
     unmount();
     await waitFor(() => expect(handlers.has("settings-changed")).toBe(false));
+  });
+});
+
+describe("Header More menu theme control", () => {
+  it("renders the theme buttons as one icon-only row under a single Theme heading", async () => {
+    renderHeader();
+    // Before opening the menu only the toolbar's theme control exists.
+    expect(screen.getAllByRole("radiogroup", { name: "Theme" })).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+
+    // Opening the More menu adds exactly one more theme group (the menu one).
+    await waitFor(() => {
+      expect(screen.getAllByRole("radiogroup", { name: "Theme" })).toHaveLength(2);
+    });
+    const groups = screen.getAllByRole("radiogroup", { name: "Theme" });
+    const menuGroup = groups[groups.length - 1];
+
+    // One horizontal row of icon-only buttons: each shows only its glyph.
+    const radios = within(menuGroup).getAllByRole("radio");
+    expect(radios.map((r) => r.getAttribute("aria-label"))).toEqual(["Light", "Dark", "System"]);
+    expect(radios.map((r) => r.textContent?.trim())).toEqual(["☀", "☾", "⚙"]);
+    // Each segment stretches to an equal share of the row width.
+    expect(radios.every((r) => r.className.includes("flex-1"))).toBe(true);
+
+    // A single "Theme" heading; the old per-option "Theme: Light" rows are gone.
+    expect(screen.getByText("Theme")).toBeInTheDocument();
+    expect(screen.queryByText(/^Theme:/)).not.toBeInTheDocument();
+  });
+
+  it("does not dismiss the panel when a theme button is clicked", async () => {
+    const onThemeChange = vi.fn();
+    renderHeader({ onThemeChange });
+
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("radiogroup", { name: "Theme" })).toHaveLength(2);
+    });
+
+    const groups = screen.getAllByRole("radiogroup", { name: "Theme" });
+    const menuGroup = groups[groups.length - 1];
+    fireEvent.click(within(menuGroup).getByRole("radio", { name: "Dark" }));
+
+    expect(onThemeChange).toHaveBeenCalledWith("dark");
+    // Give the click-to-close wrapper's deferred close and its exit animation
+    // ample time: the panel must survive the theme switch.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getAllByRole("radiogroup", { name: "Theme" })).toHaveLength(2);
+  });
+});
+
+describe("Header More menu view control", () => {
+  async function openMenuViewGroup() {
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("radiogroup", { name: "View mode" })).toHaveLength(2);
+    });
+    const groups = screen.getAllByRole("radiogroup", { name: "View mode" });
+    return groups[groups.length - 1];
+  }
+
+  it("renders the view modes as an equal-width row of icon-over-label buttons", async () => {
+    renderHeader();
+    // Before opening the menu only the toolbar's view control exists.
+    expect(screen.getAllByRole("radiogroup", { name: "View mode" })).toHaveLength(1);
+
+    const menuGroup = await openMenuViewGroup();
+    const radios = within(menuGroup).getAllByRole("radio");
+    expect(radios.map((r) => r.getAttribute("aria-label"))).toEqual(["Card", "List", "Dashboard"]);
+    // Icon sits above its name inside each button.
+    expect(radios.map((r) => r.textContent?.replace(/\s+/g, ""))).toEqual([
+      "⊞Card",
+      "☰List",
+      "📊Dashboard",
+    ]);
+    // Equal width + single vertical column layout.
+    expect(radios.every((r) => r.className.includes("flex-1"))).toBe(true);
+    expect(radios.every((r) => r.className.includes("flex-col"))).toBe(true);
+
+    // A single "View mode" heading; the old per-option "View: …" rows are gone.
+    expect(screen.getByText("View mode")).toBeInTheDocument();
+    expect(screen.queryByText(/^View:/)).not.toBeInTheDocument();
+  });
+
+  it("does not dismiss the panel when a view button is clicked", async () => {
+    const onViewModeChange = vi.fn();
+    renderHeader({ onViewModeChange });
+
+    const menuGroup = await openMenuViewGroup();
+    fireEvent.click(within(menuGroup).getByRole("radio", { name: "List" }));
+
+    expect(onViewModeChange).toHaveBeenCalledWith("list");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getAllByRole("radiogroup", { name: "View mode" })).toHaveLength(2);
   });
 });

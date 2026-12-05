@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectDetail } from "../lib/types";
 import { ProjectGrid } from "./ProjectGrid";
 import { ProjectProvider, type ProjectActions } from "../context/ProjectContext";
-import { TaskWorkspaceDialog } from "./TaskWorkspaceDialog";
+import { TaskWorkspaceSheet } from "./taskws/TaskWorkspaceSheet";
 import { ProjectGroupsPanel } from "./ProjectGroupsPanel";
 import { GitOpsPanel } from "./GitOpsPanel";
 import * as api from "../lib/tauri";
@@ -19,6 +19,7 @@ vi.mock("./ProjectCard", () => ({
 }));
 
 vi.mock("../lib/tauri", () => ({
+  onProjectsChanged: vi.fn(() => Promise.resolve(() => {})),
   gitGetFiles: vi.fn(),
   gitStashList: vi.fn().mockResolvedValue([]),
   gitGetStagedDiff: vi.fn().mockResolvedValue(""),
@@ -30,6 +31,10 @@ vi.mock("../lib/tauri", () => ({
   createTaskWorkspace: vi.fn(),
   getTaskWorkspace: vi.fn(),
   archiveTaskWorkspace: vi.fn(),
+  unarchiveTaskWorkspace: vi.fn(),
+  updateTaskWorkspace: vi.fn(),
+  reorderTaskWorkspaceEntries: vi.fn(),
+  refreshProject: vi.fn(),
   addTaskWorkspaceProject: vi.fn(),
   removeTaskWorkspaceProject: vi.fn(),
   updateTaskWorkspaceEntry: vi.fn(),
@@ -88,33 +93,33 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe("TaskWorkspaceDialog list states", () => {
+describe("TaskWorkspaceSheet list states", () => {
   it("shows loading, then the retryable error, and only then the empty copy", async () => {
     const pending = deferred<never>();
     vi.mocked(api.listTaskWorkspaces).mockReturnValueOnce(pending.promise);
 
     render(
-      <TaskWorkspaceDialog open projects={[]} onClose={vi.fn()} onSuccess={vi.fn()} onError={vi.fn()} />
+      <TaskWorkspaceSheet open projects={[]} onClose={vi.fn()} onSuccess={vi.fn()} onError={vi.fn()} />
     );
 
     // In flight: the empty hint must not appear yet.
     expect(await screen.findByText("Loading…")).toBeInTheDocument();
     expect(
-      screen.queryByText("Create a task to coordinate work across repositories.")
+      screen.queryByText("A task collects the repositories you need for one piece of work, so they can be prepared in one go.")
     ).not.toBeInTheDocument();
 
     pending.reject(new Error("list failed"));
 
     expect(await screen.findByText("Failed to load task workspaces.")).toBeInTheDocument();
     expect(
-      screen.queryByText("Create a task to coordinate work across repositories.")
+      screen.queryByText("A task collects the repositories you need for one piece of work, so they can be prepared in one go.")
     ).not.toBeInTheDocument();
 
     vi.mocked(api.listTaskWorkspaces).mockResolvedValue([]);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(
-      await screen.findByText("Create a task to coordinate work across repositories.")
+      await screen.findByText("A task collects the repositories you need for one piece of work, so they can be prepared in one go.")
     ).toBeInTheDocument();
   });
 });

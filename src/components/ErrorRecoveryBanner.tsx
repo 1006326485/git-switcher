@@ -60,7 +60,7 @@ export const ErrorRecoveryBanner = memo(function ErrorRecoveryBanner({
               <span className="text-xs text-amber-700 dark:text-amber-300">{s.description}</span>
               <button
                 onClick={() => onAction?.(s.action_type)}
-                className="ml-auto shrink-0 px-2 py-0.5 rounded text-xs font-semibold bg-amber-200 dark:bg-amber-800 text-amber-800 dark:text-amber-200 hover:bg-amber-300 dark:hover:bg-amber-700 transition-colors active:scale-95"
+                className="ml-auto shrink-0 px-2 py-0.5 rounded text-xs font-semibold bg-amber-200 dark:bg-amber-800 text-amber-800 dark:text-amber-200 hover:bg-amber-300 dark:hover:bg-amber-700 transition-colors"
               >
                 {s.action_label}
               </button>

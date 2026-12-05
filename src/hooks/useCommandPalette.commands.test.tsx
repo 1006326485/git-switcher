@@ -12,6 +12,7 @@ function setup() {
         onExportImport: vi.fn(),
         onBulkImport: vi.fn(),
         onSettings: vi.fn(),
+        onOpenTaskManager: vi.fn(),
         onExportArchive: vi.fn(),
         onFetchAll: vi.fn(),
         onPullAll: vi.fn(),

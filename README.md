@@ -38,7 +38,7 @@ If you work on multiple Git repositories every day — switching between project
 - **One-Click Branch Switching** — Switch branches across any project without leaving the app
 - **Batch Operations** — Fetch, pull, or perform any Git operation across multiple repositories simultaneously
 - **Project Groups** — Organize repositories into logical groups with custom colors
-- **Multiple View Modes** — Card, List, Compact, or Table view to match your workflow
+- **Multiple View Modes** — Card, List, or Dashboard view to match your workflow
 - **AI Code Review** — Review branch diffs with LLM integration (OpenAI-compatible API). The review prompt is editable in Settings (with a reset to default), and the model picker fetches the endpoint's model list (`GET {base}/models`), so OpenAI, DeepSeek, OpenRouter, Azure OpenAI and local servers (Ollama, LM Studio, vLLM) all work
 - **Git Log Viewer** — Browse commit history for any project
 - **Staging & Commit** — Stage files, write commit messages, and commit without opening a terminal

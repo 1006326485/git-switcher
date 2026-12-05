@@ -1,6 +1,6 @@
 use git2::{
     build::CheckoutBuilder, BranchType, DiffOptions, IndexAddOption, Repository, Status,
-    StatusOptions,
+    StatusOptions, SubmoduleIgnore, SubmoduleStatus,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use crate::models::{
     BisectState, BlameLine, BranchCompareResult, BranchHealthItem, BranchHealthReport, BranchInfo,
     ChangedFileInfo, CommitInfo, FileCommitEntry, FileStatus, GitCredential, GitFileEntry,
     GitProject, GitStatus, Group, LogEntry, MergeResult, ProjectDetail, ProjectStats, ReflogEntry,
-    RemoteInfo, StashInfo, SubmoduleInfo, TagInfo, WorktreeInfo,
+    RemoteInfo, StashInfo, SubmoduleChange, SubmoduleInfo, TagInfo, WorktreeInfo,
 };
 use crate::AppError;
 
@@ -317,6 +317,10 @@ impl GitService {
                 is_remote: false,
                 is_merged,
                 is_tag: false,
+                last_commit_timestamp: tip
+                    .and_then(|oid| repo.find_commit(oid).ok())
+                    .map(|c| c.time().seconds())
+                    .unwrap_or(0),
             });
         }
 
@@ -326,12 +330,17 @@ impl GitService {
                     match branch_result {
                         Ok((branch, _)) => match branch.name() {
                             Ok(Some(name)) => {
+                                let tip = branch.get().target();
                                 branches.push(BranchInfo {
                                     name: name.to_string(),
                                     is_current: false,
                                     is_remote: true,
                                     is_merged: false,
                                     is_tag: false,
+                                    last_commit_timestamp: tip
+                                        .and_then(|oid| repo.find_commit(oid).ok())
+                                        .map(|c| c.time().seconds())
+                                        .unwrap_or(0),
                                 });
                             }
                             Ok(None) => log::warn!("Remote branch with no UTF-8 name, skipping"),
@@ -347,12 +356,19 @@ impl GitService {
         match repo.tag_names(None) {
             Ok(tag_names) => {
                 for name in tag_names.iter().flatten() {
+                    let timestamp = repo
+                        .revparse_single(&format!("refs/tags/{}", name))
+                        .ok()
+                        .and_then(|obj| obj.peel_to_commit().ok())
+                        .map(|c| c.time().seconds())
+                        .unwrap_or(0);
                     branches.push(BranchInfo {
                         name: name.to_string(),
                         is_current: false,
                         is_remote: false,
                         is_merged: false,
                         is_tag: true,
+                        last_commit_timestamp: timestamp,
                     });
                 }
             }
@@ -618,11 +634,46 @@ impl GitService {
             .statuses(Some(&mut opts))
             .map_err(|e| AppError::Git(format!("Failed to get status: {}", e)))?;
 
+        // Submodule path -> name, so gitlink rows can be decomposed. A
+        // submodule's WT_MODIFIED flag covers two very different things: its
+        // HEAD moved (stageable from here — staging records the new gitlink)
+        // and its worktree is dirty inside (never stageable or stashable from
+        // the parent). Telling them apart is what keeps a "stage" click from
+        // being a silent no-op on the latter.
+        let submodule_names: HashMap<String, String> = repo
+            .submodules()
+            .map(|subs| {
+                subs.iter()
+                    .filter_map(|s| {
+                        let path = s.path().to_string_lossy().replace('\\', "/");
+                        s.name().map(|name| (path, name.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut files = Vec::new();
 
         for entry in statuses.iter() {
             let s = entry.status();
             let file_path = entry.path().unwrap_or("").to_string();
+
+            let submodule = submodule_names.get(&file_path).and_then(|name| {
+                repo.submodule_status(name, SubmoduleIgnore::None)
+                    .ok()
+                    .map(|st| SubmoduleChange {
+                        stageable: st.intersects(
+                            SubmoduleStatus::WD_MODIFIED
+                                | SubmoduleStatus::WD_ADDED
+                                | SubmoduleStatus::WD_DELETED,
+                        ),
+                        dirty_content: st.intersects(
+                            SubmoduleStatus::WD_INDEX_MODIFIED
+                                | SubmoduleStatus::WD_WD_MODIFIED
+                                | SubmoduleStatus::WD_UNTRACKED,
+                        ),
+                    })
+            });
 
             // Conflicted paths show neither index nor worktree flags in a way
             // the labels below understand — surface them as an unstaged
@@ -632,6 +683,7 @@ impl GitService {
                     path: file_path,
                     status: FileStatus::Modified,
                     staged: false,
+                    submodule: None,
                 });
                 continue;
             }
@@ -657,6 +709,7 @@ impl GitService {
                     path: file_path.clone(),
                     status: Self::status_label_for_index(s),
                     staged: true,
+                    submodule,
                 });
             }
 
@@ -665,12 +718,14 @@ impl GitService {
                     path: file_path,
                     status: Self::status_label_for_worktree(s),
                     staged: false,
+                    submodule,
                 });
             } else if is_untracked {
                 files.push(GitFileEntry {
                     path: file_path,
                     status: FileStatus::Untracked,
                     staged: false,
+                    submodule,
                 });
             }
         }

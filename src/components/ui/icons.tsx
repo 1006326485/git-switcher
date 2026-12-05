@@ -236,3 +236,22 @@ export function PlayIcon({ size = 14, className }: IconProps) {
     </svg>
   );
 }
+
+// ── Undo arrow (unstage / pop back out) ─────────────────────────────────────
+// Curved arrow pointing back-left: reads as "put this back where it came from".
+export function UndoIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="currentColor" className={className}>
+      <path d="M4.22 3.22a.75.75 0 0 1 1.06 1.06L3.81 5.75h6.19a4.5 4.5 0 0 1 0 9H7a.75.75 0 0 1 0-1.5h3a3 3 0 0 0 0-6H3.81l1.47 1.47a.75.75 0 1 1-1.06 1.06L1.47 7.03a.75.75 0 0 1 0-1.06l2.75-2.75Z" />
+    </svg>
+  );
+}
+
+// ── Exclamation triangle (destructive action) ───────────────────────────────
+export function WarningIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="currentColor" className={className}>
+      <path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996a.75.75 0 0 1 .75.75v3a.75.75 0 1 1-1.5 0v-3a.75.75 0 0 1 .75-.75Zm0 8a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" />
+    </svg>
+  );
+}

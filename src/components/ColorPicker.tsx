@@ -100,7 +100,7 @@ export const ColorPicker = memo(function ColorPicker({
                   type="button"
                   title={c.id}
                   onClick={() => handleSelect(c.id)}
-                  className={`w-8 h-8 rounded-full ${c.bg} flex items-center justify-center transition-transform hover:scale-110 active:scale-95`}
+                  className={`w-8 h-8 rounded-full ${c.bg} flex items-center justify-center transition-transform hover:scale-110`}
                 >
                   {currentColor === c.id && (
                     <svg width="14" height="14" viewBox="0 0 16 16" fill="white">

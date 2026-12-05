@@ -6,6 +6,7 @@ import { gitDiscardFile, gitGetFiles, gitStageFile, gitUnstageFile } from "../li
 const noop = async () => {};
 
 vi.mock("../lib/tauri", () => ({
+  onProjectsChanged: vi.fn(() => Promise.resolve(() => {})),
   gitGetFiles: vi.fn(),
   gitStashList: vi.fn().mockResolvedValue([]),
   gitGetStagedDiff: vi.fn().mockResolvedValue(""),
@@ -129,9 +130,8 @@ describe("GitOpsPanel file-row context menu", () => {
     // Wait for the file list to render, then right-click the container itself
     // (not on a file row or its interactive children, which open the file menu).
     await screen.findByText("M");
-    const container = screen.getByText("M").closest(".max-h-32");
-    expect(container).not.toBeNull();
-    fireEvent.contextMenu(container!, { target: container! });
+    const container = screen.getByTestId("gitops-file-list");
+    fireEvent.contextMenu(container, { target: container });
 
     expect(screen.getByRole("menuitem", { name: "Stage All" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Unstage All" })).toBeInTheDocument();

@@ -1,0 +1,441 @@
+/* ═══ macOS control layer ═══
+ *
+ * Primitives for surfaces that should read as native macOS controls rather than
+ * as web chrome: grouped boxes, push buttons, segmented controls, pill buttons
+ * and vibrancy panels.
+ *
+ * Rules this file encodes (see the Apple design guidance in .claude):
+ *   - Separators are hairlines from a token, never borders on four sides.
+ *   - Only rendered text carries tint weight; surfaces stay quiet.
+ *   - No press motion anywhere. Not a scale, not a translate, not a shadow
+ *     that grows or sinks, and above all no keyframe animation on :active —
+ *     a control must not vibrate or bounce under the pointer. Pressing changes
+ *     one thing: the surface colour, by one small step past hover.
+ *   - Every translucent surface degrades to a solid one under
+ *     prefers-reduced-transparency / prefers-contrast (handled in globals.css by
+ *     swapping the --mac-* tokens; the blur is dropped here).
+ *
+ * Written unlayered on purpose so it beats Tailwind utilities on the same
+ * element (e.g. a `cancel` border colour overriding `border-transparent`).
+ */
+
+/* ── Vibrancy: a floating material layer ── */
+.mac-vibrancy {
+  background-color: var(--mac-group-bg);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  /* Bright top edge reads as light catching the material; the wide soft shadow
+   * separates it from whatever scrolls underneath. */
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.5),
+    var(--mac-card-shadow);
+}
+
+.dark .mac-vibrancy {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    var(--mac-card-shadow);
+}
+
+/* ── Grouped box: the card equivalent of an NSBox / grouped table section ── */
+.mac-group {
+  background-color: var(--mac-group-bg);
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+}
+
+.dark .mac-group {
+  /* Dark mode lifts the box off the canvas instead of recessing it. */
+  background-color: var(--mac-group-bg);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.04),
+    0 1px 2px rgb(0 0 0 / 0.4);
+}
+
+/* ── Separator: hairline, inset on the leading side like a table row ── */
+.mac-separator {
+  height: 1px;
+  background-color: var(--mac-separator);
+}
+
+/* ── Push button (rounded-rect, the default macOS button) ──
+ *
+ * Press feedback discipline, following how AppKit actually behaves:
+ *
+ *   1. Pointer-down is the instant commitment point, so that is what gets the
+ *      press state — not hover, not click. It comes from CSS `:active`, not
+ *      from React state: no re-render per press, and the browser already knows
+ *      how to cancel it (drag off the button, interrupted gesture).
+ *   2. The change is a *small step in the same direction as hover*, so pressing
+ *      reads as "one more notch of the same interaction" rather than a new
+ *      visual event. Hover already darkened; press darkens slightly further.
+ *      No scale, no shadow pop, no border flash — nothing that changes the
+ *      control's geometry while the pointer is on it.
+ *   3. Hold-and-drag-off is reversible: the press visual belongs to :active, so
+ *      sliding off cancels it with no JS bookkeeping.
+ *   4. The colour step is small enough that a row of buttons pressed in quick
+ *      succession does not read as flicker.
+ */
+.mac-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  color: var(--mac-text-primary);
+  background-color: var(--mac-control-bg);
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  /* Colour only. Transitioning box-shadow on 200+ buttons costs paint on every
+   * pointer move across the card, for a change nobody can see. */
+  transition:
+    background-color 90ms ease-out,
+    opacity 90ms ease-out;
+}
+
+.mac-btn:hover:not(:disabled) {
+  background-color: rgb(0 0 0 / 0.08);
+}
+
+.dark .mac-btn:hover:not(:disabled) {
+  background-color: rgb(255 255 255 / 0.11);
+}
+
+/* Press = hover plus one notch. Kept on :active so pointer events remain the
+ * source of truth (they fire even when the motion is instant, and they cancel
+ * correctly when the pointer leaves the button). */
+.mac-btn:active:not(:disabled) {
+  background-color: rgb(0 0 0 / 0.12);
+}
+
+.dark .mac-btn:active:not(:disabled) {
+  background-color: rgb(255 255 255 / 0.15);
+}
+
+.mac-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.mac-btn:focus-visible {
+  outline: 3px solid rgb(0 122 255 / 0.35);
+  outline-offset: 1px;
+}
+
+/* Prominent (default action accent): the single blue "Commit" style button.
+ * macOS holds the accent fill steady through hover and press — a filled button
+ * that changes brightness on every pointer move reads as unstable — and moves
+ * the feedback to a light inner shade instead. */
+.mac-btn--accent {
+  color: #fff;
+  background-color: var(--mac-tint);
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.08);
+}
+
+.mac-btn--accent:hover:not(:disabled) {
+  background-color: var(--mac-tint);
+}
+
+.mac-btn--accent:active:not(:disabled) {
+  background-color: var(--mac-tint);
+  /* Barely-there shade: pressing must be perceivable without looking like the
+   * surface is being pushed in. A filled action button never sinks. */
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.14);
+}
+
+/* Destructive: stays quiet until it is the thing being pressed. macOS tints
+ * only the label, so the row doesn't shout red at rest. */
+.mac-btn--destructive {
+  color: #d70015;
+}
+
+.dark .mac-btn--destructive {
+  color: #ff453a;
+}
+
+.mac-btn--destructive:hover:not(:disabled) {
+  background-color: rgb(215 0 21 / 0.08);
+}
+
+.dark .mac-btn--destructive:hover:not(:disabled) {
+  background-color: rgb(255 69 58 / 0.1);
+}
+
+.mac-btn--destructive:active:not(:disabled) {
+  background-color: rgb(215 0 21 / 0.14);
+}
+
+.dark .mac-btn--destructive:active:not(:disabled) {
+  background-color: rgb(255 69 58 / 0.18);
+}
+
+/* Toggle button held down by state (e.g. "Hide diff" while previewing).
+ * Deliberately NOT the same weight as :active — a control that is on should
+ * not look like a control being clicked. */
+.mac-btn.is-on {
+  background-color: rgb(0 122 255 / 0.14);
+  color: var(--mac-tint);
+  box-shadow: inset 0 0 0 1px rgb(0 122 255 / 0.22);
+}
+
+.dark .mac-btn.is-on {
+  background-color: rgb(10 132 255 / 0.22);
+  color: #64b5ff;
+  box-shadow: inset 0 0 0 1px rgb(10 132 255 / 0.3);
+}
+
+/* Filled destructive button: reserved for a confirmation the user just read. */
+.mac-btn--danger {
+  color: #fff;
+  background-color: #d70015;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.1);
+}
+
+.mac-btn--danger:hover:not(:disabled) {
+  background-color: #c40012;
+}
+
+.dark .mac-btn--danger {
+  background-color: #ff453a;
+  color: #1c1c1e;
+}
+
+.dark .mac-btn--danger:hover:not(:disabled) {
+  background-color: #ff5f55;
+}
+
+.mac-btn--danger:active:not(:disabled) {
+  background-color: #ad0011;
+}
+
+.dark .mac-btn--danger:active:not(:disabled) {
+  background-color: #e93a2f;
+}
+
+/* ── Pill button: tint-as-fill, for the one main action per group ── */
+.mac-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 11px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--mac-tint);
+  background-color: rgb(0 122 255 / 0.12);
+  transition:
+    background-color 90ms ease-out,
+    opacity 90ms ease-out;
+}
+
+.dark .mac-pill {
+  color: #64b5ff;
+  background-color: rgb(10 132 255 / 0.2);
+}
+
+.mac-pill:hover:not(:disabled) {
+  background-color: rgb(0 122 255 / 0.18);
+}
+
+.dark .mac-pill:hover:not(:disabled) {
+  background-color: rgb(10 132 255 / 0.28);
+}
+
+.mac-pill:active:not(:disabled) {
+  background-color: rgb(0 122 255 / 0.26);
+}
+
+.dark .mac-pill:active:not(:disabled) {
+  background-color: rgb(10 132 255 / 0.36);
+}
+
+.mac-pill:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ── Segmented control: one track, the selection as a floating thumb ── */
+.mac-segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background-color: var(--mac-control-bg);
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+}
+
+.mac-segment {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--mac-text-secondary);
+  transition:
+    background-color 120ms var(--ease-out-soft),
+    color 120ms var(--ease-out-soft),
+    box-shadow 120ms var(--ease-out-soft);
+}
+
+.mac-segment:hover {
+  color: var(--mac-text-primary);
+}
+
+.mac-segment[aria-selected="true"],
+.mac-segment[data-selected="true"] {
+  color: var(--mac-text-primary);
+  background-color: var(--mac-control-active);
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 0.12),
+    0 0 0 0.5px rgb(0 0 0 / 0.06);
+}
+
+.dark .mac-segment[aria-selected="true"],
+.dark .mac-segment[data-selected="true"] {
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 0.4),
+    0 0 0 0.5px rgb(255 255 255 / 0.08);
+}
+
+/* ── Row: table-row hover, leading rail, and press feedback ── */
+.mac-row {
+  border-radius: 6px;
+  transition: background-color 90ms ease-out;
+}
+
+.mac-row:hover {
+  background-color: rgb(0 0 0 / 0.04);
+}
+
+.dark .mac-row:hover {
+  background-color: rgb(255 255 255 / 0.05);
+}
+
+/* ── No motion, ever ──
+ * Every control in this layer is colour-only, so any transition that still
+ * carries a duration from a utility class (duration-150, transition-all,
+ * animate-*) is by definition a leftover. Neutralising the animation/transition
+ * durations here means a stray class cannot reintroduce a bounce, a pop or a
+ * slide on the cards. Width/height transitions (e.g. a progress bar) are the one
+ * exception and keep theirs via .mac-keep-motion. */
+.mac-btn,
+.mac-btn *,
+.mac-pill,
+.mac-pill *,
+.mac-row,
+.mac-row *,
+.mac-group {
+  animation-duration: 0s !important;
+  animation-delay: 0s !important;
+  transition-timing-function: linear;
+}
+
+/* ── Reduced motion: the colour cues are instant ── */
+@media (prefers-reduced-motion: reduce) {
+  .mac-btn,
+  .mac-pill,
+  .mac-segment,
+  .mac-row {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ── Touch / no-hover input: hover styling is meaningless ──
+ * On a device whose pointer has no hover, the hover rule above would latch
+ * after a tap and leave a button looking permanently hovered. Scope it away. */
+@media (hover: none) {
+  .mac-btn:hover:not(:disabled) {
+    background-color: var(--mac-control-bg);
+  }
+
+  .mac-btn--accent:hover:not(:disabled) {
+    background-color: var(--mac-tint);
+  }
+
+  .mac-btn--destructive:hover:not(:disabled) {
+    background-color: transparent;
+  }
+
+  .mac-pill:hover:not(:disabled) {
+    background-color: rgb(0 122 255 / 0.12);
+  }
+
+  .dark .mac-pill:hover:not(:disabled) {
+    background-color: rgb(10 132 255 / 0.2);
+  }
+
+  .mac-row:hover {
+    background-color: transparent;
+  }
+}
+
+/* ── Sheet (side drawer) ───────────────────────────────────────────────────
+ * The macOS answer to a full-screen modal: a panel that slides in from the
+ * trailing edge and leaves the window behind it visible and in context. Used
+ * by surfaces that stay open while the user works (task workspaces), which a
+ * centred dialog would block.
+ *
+ * Panel class is NOT layered, so it wins against utility classes; the entrance
+ * keyframes are used through inline `animation` (`.mac-sheet` carries the
+ * default so the component only has to say "animate"). */
+@keyframes macSheetIn {
+  from {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+@keyframes macSheetOut {
+  from {
+    transform: translateX(0);
+    opacity: 1;
+  }
+  to {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+.mac-sheet {
+  background: var(--surface-1);
+  border-left: 1px solid var(--mac-separator);
+  box-shadow: -18px 0 48px -24px rgb(16 24 40 / 0.28);
+  animation: macSheetIn 260ms var(--ease-spring) both;
+}
+
+.dark .mac-sheet {
+  /* A black drop shadow is invisible over a dark window; the separating line
+     does the work instead. */
+  box-shadow: none;
+  border-left-color: rgb(255 255 255 / 0.08);
+}
+
+.mac-sheet--closing {
+  animation: macSheetOut 180ms var(--ease-out-soft) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mac-sheet,
+  .mac-sheet--closing {
+    animation: none;
+  }
+}

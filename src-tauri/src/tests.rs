@@ -72,6 +72,36 @@ fn lists_tags_in_the_branch_picker_and_switches_to_them() {
     );
 }
 
+#[test]
+fn branch_listing_reports_tip_commit_timestamps() {
+    let fixture = GitFixture::new();
+    let path = fixture.path();
+
+    GitService::create_branch(path, "feature/dated", None).unwrap();
+    GitService::create_tag(path, "v2.0.0", None, None).unwrap();
+
+    let repo = fixture.open();
+    let branches = GitService::get_branches(&repo).unwrap();
+    let head_time = repo
+        .head()
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .time()
+        .seconds();
+    assert!(head_time > 0);
+
+    // Local branches and tags resolve to the same HEAD tip here, so their
+    // recency key must equal that commit's time — the picker sorts on it.
+    for name in ["feature/dated", "v2.0.0"] {
+        let entry = branches
+            .iter()
+            .find(|branch| branch.name == name)
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        assert_eq!(entry.last_commit_timestamp, head_time, "{name} tip time");
+    }
+}
+
 /// A remote-only branch must appear locally after it is switched to, and the
 /// new local branch must track the remote-tracking ref it came from.
 #[test]

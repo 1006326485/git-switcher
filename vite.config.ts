@@ -29,6 +29,8 @@ export default defineConfig(async () => ({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
+    // Nested git worktrees under .agents/ carry stale copies of every test.
+    exclude: ["**/node_modules/**", "**/dist/**", "**/.agents/**"],
   },
   server: {
     port: 1420,

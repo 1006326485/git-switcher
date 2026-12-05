@@ -18,22 +18,10 @@ import {
 } from "@dnd-kit/sortable";
 import type { ProjectDetail, ViewMode, SortOption } from "../lib/types";
 import { ProjectCard } from "./ProjectCard";
-import {
-  cardExpandInFromLeft,
-  cardExpandInFromRight,
-  prefersReducedMotion,
-  CARD_EXPAND_MS,
-} from "./ui/primitives";
+import { prefersReducedMotion } from "./ui/primitives";
 import { ProjectList } from "./ProjectList";
-import { ProjectCompact } from "./ProjectCompact";
-import { ProjectTable } from "./ProjectTable";
 import { DashboardView, type DashboardFilter } from "./DashboardView";
-import { SkeletonRow, SkeletonCard, SkeletonTable, SkeletonDashboard, SkeletonGroup, CARD_GRID } from "./ui/Skeleton";
-
-// Mirrors ProjectTable's <thead> (name, branch, modified, staged, untracked,
-// ahead, behind, stash, actions). Kept here so the table skeleton draws the
-// same number of columns the real table does.
-const TABLE_COLUMNS = 9;
+import { SkeletonRow, SkeletonCard, SkeletonDashboard, SkeletonGroup, CARD_GRID } from "./ui/Skeleton";
 
 /**
  * How long the skeleton→content crossfade runs. Matches the
@@ -54,23 +42,37 @@ const SORT_KEYS: Record<SortOption, "custom" | "nameAsc" | "nameDesc" | "modifie
 /**
  * Columns the card grid paints at the current viewport, mirroring the
  * Tailwind breakpoints below (md=768px, xl=1280px, 2xl=1536px). Used to find
- * the visual row of the card being expanded, so it can take that whole row
- * and slide in from the correct side.
+ * the visual row of the card being expanded, so it can take that whole row.
  */
 function cardGridColumns(width: number) {
   return width >= 1536 ? 4 : width >= 1280 ? 3 : width >= 768 ? 2 : 1;
 }
 
 /**
- * Collapse animates by handing the reflow to the browser (see the View
- * Transition rules in styles/globals.css). Older WebKit has no
- * startViewTransition, and asking for reduced motion means the collapse should
- * just snap — both fall back to folding the panel in place first.
+ * Card-view Git Operations panel: which card currently owns the full row.
+ * Null = nothing expanded. The body is shown by the card's own grow (one
+ * continuous motion), so `bodyOpen` is always true while a card is open and
+ * only exists to keep the staged-body contract GitOpsPanel already speaks.
  */
-function canSmoothReflow() {
+interface PanelState {
+  id: string;
+  bodyOpen: boolean;
+}
+
+/** FLIP timing, shared with the body/exit keyframes in styles/globals.css. */
+const MORPH_MS = 260;
+const MORPH_EASE = "cubic-bezier(0.22, 0.9, 0.24, 1)";
+
+/**
+ * Whether the card can morph with FLIP. Needs the Web Animations API and a
+ * real layout; older WebKit and reduced-motion snap the layout in one commit
+ * instead. jsdom (tests) has no `Element.animate`, so it takes the snap path.
+ */
+function canMorph() {
   return (
     typeof document !== "undefined" &&
-    typeof document.startViewTransition === "function" &&
+    typeof Element !== "undefined" &&
+    typeof Element.prototype.animate === "function" &&
     !prefersReducedMotion()
   );
 }
@@ -103,57 +105,204 @@ export const ProjectGrid = memo(function ProjectGrid({
   focusedIndex,
 }: ProjectGridProps) {
   const { t } = useTranslation();
-  // Card view: project whose Git Operations panel is open, making its card
-  // span the whole grid row (null = nothing expanded). Other views
-  // self-manage their panel state.
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  // The card whose panel is folding shut. It keeps `col-span-full` and its
-  // row-start `order` for one animation cycle, otherwise the grid reflows
-  // before the body has finished collapsing.
-  const [closingId, setClosingId] = useState<string | null>(null);
+  // Card view: which card owns the full row. Null = nothing expanded. Other
+  // views self-manage their panel state.
+  const [panel, setPanel] = useState<PanelState | null>(null);
+  // Read by the morph routine, which resolves outside React's render, so a
+  // late continuation on a superseded card is a no-op.
+  const panelRef = useRef(panel);
+  panelRef.current = panel;
   const [columns, setColumns] = useState(() =>
     typeof window === "undefined" ? 1 : cardGridColumns(window.innerWidth)
+  );
+  const smooth = canMorph();
+  // The card grid: the FLIP routine needs the live wrappers, not a render of
+  // them, so it can measure old vs new boxes across the commit.
+  const gridRef = useRef<HTMLDivElement | null>(null);
+
+  // Tweens/overlays from the in-flight morph. A second click cancels them and
+  // re-measures the settled layout, instead of stacking animations.
+  const morphRef = useRef<{
+    overlays: HTMLElement[];
+    anims: Animation[];
+    restore: Array<() => void>;
+  } | null>(null);
+
+  const cancelMorph = useCallback(() => {
+    const active = morphRef.current;
+    if (!active) return;
+    active.anims.forEach((a) => {
+      try {
+        a.cancel();
+      } catch {
+        /* already finished */
+      }
+    });
+    active.overlays.forEach((o) => o.remove());
+    active.restore.forEach((fn) => fn());
+    morphRef.current = null;
+  }, []);
+
+  useEffect(() => () => cancelMorph(), [cancelMorph]);
+
+  const slotEls = useCallback(
+    () => (gridRef.current ? (Array.from(gridRef.current.children) as HTMLElement[]) : []),
+    [],
+  );
+  const slotId = (el: HTMLElement) => el.getAttribute("data-slot-id") ?? "";
+
+  /**
+   * Moves the card view to `nextId` (null = collapsed) as ONE continuous
+   * motion.
+   *
+   * A grid `col-span` width cannot be tweened by the browser, and scaling a
+   * view-transition snapshot of it stretches the header text — both were the
+   * old "wide-then-tall" seam. So the layout is committed in a single
+   * `flushSync` (the card takes/leaves the full row, the siblings re-flow),
+   * and the boxes are animated by hand with FLIP:
+   *   - the card that GROWS is redrawn as a fixed overlay interpolating
+   *     left/top/width/height from its old cell to its new box; its content
+   *     re-flows crisply at every frame (no snapshot), revealing the body as
+   *     the height opens;
+   *   - the card that SHRINKS keeps a clone of its open self and shrinks the
+   *     same way;
+   *   - every other card translates from its old slot to its new one.
+   * The real cards stay at the committed layout (hidden while an overlay
+   * covers them), so ending the tweens is a no-op hand-off.
+   */
+  const morphTo = useCallback(
+    (nextId: string | null) => {
+      const liveId = panelRef.current?.id ?? null;
+      if (liveId === nextId) return;
+      if (!canMorph()) {
+        flushSync(() => setPanel(nextId ? { id: nextId, bodyOpen: true } : null));
+        return;
+      }
+      cancelMorph();
+      const wrappersBefore = slotEls();
+      const before = new Map<string, DOMRect>();
+      wrappersBefore.forEach((el) => before.set(slotId(el), el.getBoundingClientRect()));
+      // Clone the currently-open card BEFORE the commit, so the shrink overlay
+      // shows its open body rather than the already-folded one.
+      let shrinkClone: HTMLElement | null = null;
+      if (liveId && liveId !== nextId) {
+        const el = wrappersBefore.find((w) => slotId(w) === liveId);
+        if (el) shrinkClone = el.cloneNode(true) as HTMLElement;
+      }
+      flushSync(() => setPanel(nextId ? { id: nextId, bodyOpen: true } : null));
+      const wrappersAfter = slotEls();
+      const after = new Map<string, DOMRect>();
+      wrappersAfter.forEach((el) => after.set(slotId(el), el.getBoundingClientRect()));
+
+      const overlays: HTMLElement[] = [];
+      const anims: Animation[] = [];
+      const restore: Array<() => void> = [];
+      const morphing = new Set<string>();
+      if (liveId && liveId !== nextId) morphing.add(liveId);
+      if (nextId) morphing.add(nextId);
+
+      const overlayFor = (clone: HTMLElement, from: DOMRect, to: DOMRect, z: number) => {
+        const ov = document.createElement("div");
+        ov.style.cssText =
+          `position:fixed;left:${from.left}px;top:${from.top}px;` +
+          `width:${from.width}px;height:${from.height}px;overflow:hidden;` +
+          `z-index:${z};pointer-events:none;margin:0;padding:0;`;
+        clone.style.margin = "0";
+        clone.style.width = "100%";
+        clone.style.height = "auto";
+        ov.appendChild(clone);
+        document.body.appendChild(ov);
+        overlays.push(ov);
+        anims.push(
+          ov.animate(
+            [
+              { left: `${from.left}px`, top: `${from.top}px`, width: `${from.width}px`, height: `${from.height}px` },
+              { left: `${to.left}px`, top: `${to.top}px`, width: `${to.width}px`, height: `${to.height}px` },
+            ],
+            { duration: MORPH_MS, easing: MORPH_EASE, fill: "both" },
+          ),
+        );
+      };
+
+      // Grow the opening card from its old cell to its new full-row box,
+      // cloning the committed (open) card so the overlay has the body to reveal.
+      if (nextId) {
+        const el = wrappersAfter.find((w) => slotId(w) === nextId);
+        const from = before.get(nextId);
+        const to = after.get(nextId);
+        if (el && from && to) {
+          overlayFor(el.cloneNode(true) as HTMLElement, from, to, 80);
+          const prev = el.style.opacity;
+          el.style.opacity = "0";
+          restore.push(() => {
+            el.style.opacity = prev;
+          });
+        }
+      }
+      // Shrink the closing card from its full-row box back into its column.
+      if (liveId && liveId !== nextId && shrinkClone) {
+        const from = before.get(liveId);
+        const to = after.get(liveId);
+        if (from && to) {
+          overlayFor(shrinkClone, from, to, 81);
+          const el = wrappersAfter.find((w) => slotId(w) === liveId);
+          if (el) {
+            const prev = el.style.opacity;
+            el.style.opacity = "0";
+            restore.push(() => {
+              el.style.opacity = prev;
+            });
+          }
+        }
+      }
+      // Slide every other card from its old slot to its new one.
+      wrappersAfter.forEach((el) => {
+        const id = slotId(el);
+        if (morphing.has(id)) return;
+        const from = before.get(id);
+        const to = after.get(id);
+        if (!from || !to) return;
+        const dx = from.left - to.left;
+        const dy = from.top - to.top;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+        el.style.transformOrigin = "top left";
+        anims.push(
+          el.animate(
+            [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "translate(0px, 0px)" }],
+            { duration: MORPH_MS, easing: MORPH_EASE, fill: "both" },
+          ),
+        );
+        restore.push(() => {
+          el.style.transform = "";
+        });
+      });
+
+      const settle = () => {
+        overlays.forEach((o) => o.remove());
+        restore.forEach((fn) => fn());
+        morphRef.current = null;
+      };
+      morphRef.current = { overlays, anims, restore };
+      if (anims.length === 0) {
+        settle();
+        return;
+      }
+      Promise.all(anims.map((a) => a.finished.catch(() => undefined))).then(settle);
+    },
+    [cancelMorph, slotEls],
   );
 
   const handleToggleGitOps = useCallback(
     (id: string) => {
-      if (expandedId === id) {
-        // Collapse: drop the full-row span on this very frame so the browser
-        // can interpolate the reflow (card shrinking, siblings sliding back)
-        // between the two states. The DOM update has to be flushed inside the
-        // update callback, otherwise React commits after the old state has
-        // already been captured and nothing moves.
-        setClosingId(null);
-        if (canSmoothReflow()) {
-          // A newer toggle skips the running transition, which rejects
-          // `finished`; that is the expected outcome of an interruption, not
-          // an error worth surfacing in the console.
-          document
-            .startViewTransition(() => flushSync(() => setExpandedId(null)))
-            .finished?.catch(() => {});
-        } else {
-          // No view transitions (older WebKit, or reduced motion): fold the
-          // panel shut in place first, reflowing only once it is done.
-          setClosingId(id);
-          setExpandedId(null);
-        }
-      } else {
-        // Expanding another card supersedes any fold still in flight.
-        setClosingId(null);
-        setExpandedId(id);
-      }
+      const live = panelRef.current;
+      // Same card → collapse; a different card (or none) → open it. Either way
+      // it is one morph; opening another card shrinks the old one and grows the
+      // new one in the same pass.
+      morphTo(live && live.id === id ? null : id);
     },
-    [expandedId]
+    [morphTo],
   );
 
-  useEffect(() => {
-    if (!closingId) return;
-    const timer = window.setTimeout(
-      () => setClosingId(null),
-      prefersReducedMotion() ? 0 : CARD_EXPAND_MS
-    );
-    return () => window.clearTimeout(timer);
-  }, [closingId]);
 
   useEffect(() => {
     const onResize = () => setColumns(cardGridColumns(window.innerWidth));
@@ -212,20 +361,12 @@ export const ProjectGrid = memo(function ProjectGrid({
     // One `animate-pulse` per view, not per bar: the bars carry the shimmer,
     // the group carries the breath, so the placeholder cannot stack opacity
     // and the card borders stay calm.
-    if (viewMode === "list" || viewMode === "compact") {
+    if (viewMode === "list") {
       return (
         <SkeletonGroup className="flex flex-col gap-2">
           {Array.from({ length: 8 }).map((_, i) => (
-            <SkeletonRow key={i} compact={viewMode === "compact"} />
+            <SkeletonRow key={i} />
           ))}
-        </SkeletonGroup>
-      );
-    }
-
-    if (viewMode === "table") {
-      return (
-        <SkeletonGroup>
-          <SkeletonTable columns={TABLE_COLUMNS} />
         </SkeletonGroup>
       );
     }
@@ -343,7 +484,7 @@ export const ProjectGrid = memo(function ProjectGrid({
     );
   }
 
-  const sortable = viewMode !== "dashboard" && viewMode !== "table" && !!onReorder && sortBy === "custom";
+  const sortable = viewMode !== "dashboard" && !!onReorder && sortBy === "custom";
   const strategy = viewMode === "card" ? rectSortingStrategy : verticalListSortingStrategy;
 
   const sortBanner = sortBy && sortBy !== "custom" && onSortChange ? (
@@ -372,18 +513,6 @@ export const ProjectGrid = memo(function ProjectGrid({
             <ProjectList projects={projects} sortable={sortable} focusedIndex={focusedIndex} />
           </div>
         );
-      case "compact":
-        return (
-          <div className={crossfadeClass}>
-            <ProjectCompact projects={projects} sortable={sortable} focusedIndex={focusedIndex} />
-          </div>
-        );
-      case "table":
-        return (
-          <div className={crossfadeClass}>
-            <ProjectTable projects={projects} focusedIndex={focusedIndex} />
-          </div>
-        );
       case "card":
       default: {
         // Expanding Git Operations makes the card itself take the whole grid
@@ -392,36 +521,24 @@ export const ProjectGrid = memo(function ProjectGrid({
         // full-row span would leave a hole mid-row, so the expanded card is
         // moved to the start of its visual row through CSS `order`; DOM
         // order is untouched and dnd-kit keeps sorting the logical list.
-        const expandedIndex = expandedId
-          ? projects.findIndex((p) => p.project.id === expandedId)
+        // The FLIP morph in `morphTo` measures these wrappers (via
+        // `data-slot-id`) before and after the commit and slides them into
+        // place, so the expanded card lands at its row start without a
+        // teleport and the cards it displaces follow it down.
+        const activeIndex = panel
+          ? projects.findIndex((p) => p.project.id === panel.id)
           : -1;
-        // A card that is folding shut still owns the row until its body has
-        // actually collapsed, so the reflow lands on the final frame instead
-        // of cutting the panel off mid-fold.
-        const closingIndex =
-          closingId && expandedIndex < 0
-            ? projects.findIndex((p) => p.project.id === closingId)
-            : -1;
-        const activeIndex = expandedIndex >= 0 ? expandedIndex : closingIndex;
         const rowStartIndex =
           activeIndex >= 0 ? activeIndex - (activeIndex % columns) : -1;
-        // The expanded card slides in from the half of the row it sits in
-        // (single-column grids always resolve to the left).
-        const directionClass =
-          activeIndex >= 0 && activeIndex % columns >= columns / 2
-            ? cardExpandInFromRight
-            : cardExpandInFromLeft;
-
         return (
-          <div className={`${CARD_GRID} items-start${crossfadeClass}`}>
+          <div ref={gridRef} className={`${CARD_GRID} items-start${crossfadeClass}`}>
             {projects.map((detail, index) => {
-              const expanded = expandedIndex === index;
-              const collapsing = closingIndex === index;
+              const expanded = index === activeIndex;
               // A bijection over [0..n): the expanded card takes the row's
               // first slot and every card it displaced slides one slot later,
               // so everything else keeps its position.
               const order =
-                expanded || collapsing
+                expanded
                   ? rowStartIndex
                   : activeIndex > index && index >= rowStartIndex
                     ? index + 1
@@ -430,23 +547,22 @@ export const ProjectGrid = memo(function ProjectGrid({
               return (
                 <div
                   key={detail.project.id}
-                  className={`min-w-0 ${expanded || collapsing ? "col-span-full" : ""}${expanded ? ` ${directionClass}` : ""}`}
-                  style={{
-                    ...(order === index ? {} : { order }),
-                    // Every card is its own view-transition group, so on
-                    // collapse the browser tweens each box back to its own
-                    // slot — the expanded one shrinking, the siblings it
-                    // pushed down sliding home — instead of teleporting.
-                    viewTransitionName: `gitops-card-${detail.project.id}`,
-                  }}
+                  data-slot-id={detail.project.id}
+                  className={`min-w-0 ${expanded ? "col-span-full" : ""}`}
+                  style={order === index ? undefined : { order }}
                 >
                   <ProjectCard
                     detail={detail}
                     sortable={sortable}
                     projectIndex={index}
                     isFocused={focusedIndex === index}
+                    // The body lives inside the card the whole time; it is
+                    // revealed by the card's own growth, so it is rendered
+                    // instantly open (`bodyInstant`) and needs no unfold of its
+                    // own — that second beat was the old "wide then tall" seam.
                     gitOpsOpen={expanded}
-                    gitOpsClosing={collapsing}
+                    gitOpsBodyOpen={expanded ? true : undefined}
+                    gitOpsBodyInstant={smooth}
                     onToggleGitOps={() => handleToggleGitOps(detail.project.id)}
                   />
                 </div>

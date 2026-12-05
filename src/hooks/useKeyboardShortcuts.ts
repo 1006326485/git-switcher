@@ -166,8 +166,6 @@ export function useKeyboardShortcuts(
       // semantics as every other modifier binding in this table.
       if (match("viewCard", () => handlers.onViewModeChange?.("card"))) return;
       if (match("viewList", () => handlers.onViewModeChange?.("list"))) return;
-      if (match("viewCompact", () => handlers.onViewModeChange?.("compact"))) return;
-      if (match("viewTable", () => handlers.onViewModeChange?.("table"))) return;
       if (match("viewDashboard", () => handlers.onViewModeChange?.("dashboard"))) return;
       if (match("fetchAll", () => handlers.onFetchAll?.())) return;
       if (match("openSettings", () => handlers.onOpenSettings?.())) return;

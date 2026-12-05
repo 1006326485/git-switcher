@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::models::{AppSettings, GitProject, Group, ProjectDetail};
-use crate::services::{GitService, WorkspaceService};
+use crate::services::{GitService, ProjectWatcher, WorkspaceService};
 use crate::AppError;
 
 use super::try_update_activity;
@@ -157,14 +157,25 @@ pub async fn remove_project(id: String, db: State<'_, Database>) -> Result<(), A
 }
 
 #[tauri::command]
-pub async fn list_projects(db: State<'_, Database>) -> Result<Vec<ProjectDetail>, AppError> {
+pub async fn list_projects(
+    db: State<'_, Database>,
+    watcher: State<'_, ProjectWatcher>,
+) -> Result<Vec<ProjectDetail>, AppError> {
     let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || {
+    let db_for_watch = db.clone();
+    let result = tokio::task::spawn_blocking(move || {
         let projects = db.get_all_projects()?;
         Ok(super::fetch_project_details_batch(&db, projects))
     })
     .await
-    .map_err(|e| AppError::Other(format!("Task failed: {}", e)))?
+    .map_err(|e| AppError::Other(format!("Task failed: {}", e)))?;
+    // Keep the filesystem watcher's project set in sync with the DB. Cheap: it
+    // is a no-op for projects already being watched, so it only does real work
+    // for a project that was just imported or removed.
+    if result.is_ok() {
+        watcher.reconcile(&db_for_watch);
+    }
+    result
 }
 
 #[tauri::command]

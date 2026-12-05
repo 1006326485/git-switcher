@@ -205,6 +205,12 @@ impl LlmService {
         let prompt = Self::build_review_prompt(&config.review_prompt, &diff_text);
 
         let response = Self::call_llm_api(config, &prompt).await?;
+        if response.trim().is_empty() {
+            return Err(AppError::Llm(crate::i18n::tl(
+                "backend.ai.emptyResponse",
+                &[],
+            )));
+        }
         let findings = Self::parse_findings(&response);
 
         Ok(ReviewResult {
@@ -700,9 +706,19 @@ One paragraph overall assessment of this diff.
         let diff_text = Self::format_diff_for_llm(diff);
         let prompt = Self::build_review_prompt(&config.review_prompt, &diff_text);
 
+        // Send the configured budget as-is: the settings field offers up to
+        // 32768, and clamping here silently truncated reviews mid-sentence.
         let response =
-            Self::call_llm_api_streaming(config, &prompt, app, config.max_tokens.clamp(256, 4096))
-                .await?;
+            Self::call_llm_api_streaming(config, &prompt, app, config.max_tokens).await?;
+        // A stream that resolves with no text means the endpoint sent only
+        // metadata we could not read. Fail loudly instead of saving and
+        // showing a blank review.
+        if response.trim().is_empty() {
+            return Err(AppError::Llm(crate::i18n::tl(
+                "backend.ai.emptyResponse",
+                &[],
+            )));
+        }
         let findings = Self::parse_findings(&response);
 
         Ok(ReviewResult {
@@ -743,16 +759,31 @@ One paragraph overall assessment of this diff.
         }
     }
 
-    /// Extract content text from an SSE `data:` line. Returns `Some(text)` if the
-    /// line contained a content delta, `None` otherwise (including for `[DONE]`).
+    /// Extract text from an SSE `data:` line. Returns `Some(text)` when the
+    /// delta carries `content`, falling back to `reasoning_content` so that a
+    /// reasoning model (DeepSeek, o-series, Gemini thinking) streams its
+    /// thinking while `content` stays empty. Without the fallback the stream
+    /// reads as zero characters and the review is saved blank. Returns `None`
+    /// for `[DONE]`, role-only and other non-text deltas.
     fn extract_sse_content(line: &str) -> Option<String> {
-        let data = line.strip_prefix("data: ")?;
-        if data == "[DONE]" {
+        // Trimmed by the caller, but tolerate a `data:` line without the space.
+        let data = line
+            .strip_prefix("data: ")
+            .or_else(|| line.strip_prefix("data:"))?;
+        if data.trim() == "[DONE]" {
             return None;
         }
-        let json: serde_json::Value = serde_json::from_str(data).ok()?;
-        let content = json["choices"][0]["delta"]["content"].as_str()?;
-        Some(content.to_string())
+        let json: serde_json::Value = serde_json::from_str(data.trim()).ok()?;
+        let delta = &json["choices"][0]["delta"];
+        let text = delta["content"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                delta["reasoning_content"]
+                    .as_str()
+                    .filter(|c| !c.is_empty())
+            })?;
+        Some(text.to_string())
     }
 
     async fn call_llm_api_streaming(
@@ -769,6 +800,10 @@ One paragraph overall assessment of this diff.
             "temperature": config.temperature,
             "max_tokens": max_tokens,
             "stream": true,
+            // Reasoning models otherwise spend the budget on invisible
+            // `reasoning_content` before writing the review. Providers that do
+            // not know the flag ignore it; those that know it answer directly.
+            "reasoning_effort": "none",
             "messages": [
                 {
                     "role": "user",
@@ -874,6 +909,51 @@ mod tests {
         assert!(LlmService::DEFAULT_REVIEW_PROMPT.contains("\n## Findings\n"));
         assert!(LlmService::DEFAULT_REVIEW_PROMPT.contains("### 🔴 [Critical]"));
         assert!(LlmService::DEFAULT_REVIEW_PROMPT.contains("- **File:**"));
+    }
+
+    /// Regression: a reasoning model (DeepSeek, o-series, Gemini thinking)
+    /// streams its thinking in `reasoning_content` while `content` stays empty.
+    /// Reading only `content` produced a zero-character stream, so the review
+    /// was saved blank and the dialog had nothing to show.
+    #[test]
+    fn sse_delta_with_only_reasoning_content_still_yields_text() {
+        let reasoning =
+            r#"data: {"choices":[{"delta":{"reasoning_content":"Looking at the diff..."}}]}"#;
+        assert_eq!(
+            LlmService::extract_sse_content(reasoning).as_deref(),
+            Some("Looking at the diff...")
+        );
+
+        // Visible content wins once the model gets to the answer.
+        let content = r#"data: {"choices":[{"delta":{"content":"Review text"}}]}"#;
+        assert_eq!(
+            LlmService::extract_sse_content(content).as_deref(),
+            Some("Review text")
+        );
+    }
+
+    #[test]
+    fn sse_done_role_and_blank_deltas_yield_no_text() {
+        assert_eq!(LlmService::extract_sse_content("data: [DONE]"), None);
+        assert_eq!(
+            LlmService::extract_sse_content(
+                r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#
+            ),
+            None
+        );
+        assert_eq!(
+            LlmService::extract_sse_content(
+                r#"data: {"choices":[{"delta":{"content":"","reasoning_content":""}}]}"#
+            ),
+            None
+        );
+        // A `data:` line without the conventional space is legal SSE.
+        assert_eq!(
+            LlmService::extract_sse_content(r#"data:{"choices":[{"delta":{"content":"ok"}}]}"#)
+                .as_deref(),
+            Some("ok")
+        );
+        assert_eq!(LlmService::extract_sse_content("event: ping"), None);
     }
 
     #[test]

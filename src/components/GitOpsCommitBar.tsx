@@ -57,7 +57,7 @@ export const GitOpsCommitBar = memo(function GitOpsCommitBar({
               disabled={generatingMsg}
               title={t("commitbar.generateAria")}
               aria-label={t("commitbar.generateAria")}
-              className="px-2 py-1.5 rounded-lg text-xs font-medium bg-purple-100 dark:bg-purple-900/20 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/50 hover:bg-purple-200 dark:hover:bg-purple-900/40 disabled:opacity-50 transition-colors duration-150 active:scale-[0.98]"
+              className="px-2 py-1.5 rounded-lg text-xs font-medium bg-purple-100 dark:bg-purple-900/20 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/50 hover:bg-purple-200 dark:hover:bg-purple-900/40 disabled:opacity-50 transition-colors duration-150"
             >
               {generatingMsg ? (
                 <Spinner size="xs" />
@@ -70,14 +70,14 @@ export const GitOpsCommitBar = memo(function GitOpsCommitBar({
               title={t("commitbar.toggleDiffAria")}
               aria-label={t("commitbar.toggleDiffAria")}
               aria-expanded={showDiff}
-              className={`px-2 py-1.5 rounded-lg text-xs font-medium transition-colors duration-150 active:scale-[0.98] ${showDiff ? "bg-teal-200 dark:bg-teal-800/50 text-teal-800 dark:text-teal-200 border border-teal-300 dark:border-teal-700/50" : "bg-teal-100 dark:bg-teal-900/20 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800/50 hover:bg-teal-200 dark:hover:bg-teal-900/40"}`}
+              className={`px-2 py-1.5 rounded-lg text-xs font-medium transition-colors duration-150 ${showDiff ? "bg-teal-200 dark:bg-teal-800/50 text-teal-800 dark:text-teal-200 border border-teal-300 dark:border-teal-700/50" : "bg-teal-100 dark:bg-teal-900/20 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800/50 hover:bg-teal-200 dark:hover:bg-teal-900/40"}`}
             >
               {showDiff ? t("commitbar.hideDiff") : t("commitbar.previewDiff")}
             </button>
             <button
               onClick={onCommit}
               disabled={!commitMsg.trim() || isLoading("commit")}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:bg-gray-400 text-white transition-colors duration-150 active:scale-[0.98]"
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:bg-gray-400 text-white transition-colors duration-150"
             >
               {isLoading("commit") ? t("commitbar.committing") : t("commitbar.commit")}
             </button>

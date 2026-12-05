@@ -15,6 +15,7 @@ import { ProjectProvider } from "./context/ProjectContext";
 const AddProjectDialog = lazy(() => import("./components/AddProjectDialog"));
 const BulkImportDialog = lazy(() => import("./components/BulkImportDialog"));
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { OperationConfirmDialog } from "./components/OperationConfirmDialog";
 const ExportImportDialog = lazy(() => import("./components/ExportImportDialog"));
 const ExportArchiveDialog = lazy(() => import("./components/ExportArchiveDialog"));
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
@@ -23,7 +24,8 @@ const QuickDiffPanel = lazy(() => import("./components/QuickDiffPanel"));
 const TerminalPanel = lazy(() => import("./components/TerminalPanel"));
 const CommandPalette = lazy(() => import("./components/CommandPalette"));
 const ScriptPickerDialog = lazy(() => import("./components/ScriptPickerDialog"));
-const TaskWorkspaceDialog = lazy(() => import("./components/TaskWorkspaceDialog").then((module) => ({ default: module.TaskWorkspaceDialog })));
+const TaskWorkspaceSheet = lazy(() => import("./components/taskws/TaskWorkspaceSheet").then((module) => ({ default: module.TaskWorkspaceSheet })));
+const TaskManagerDialog = lazy(() => import("./components/TaskManagerDialog").then((module) => ({ default: module.TaskManagerDialog })));
 const ConflictResolver = lazy(() => import("./components/ConflictResolver").then((module) => ({ default: module.ConflictResolver })));
 import { useProjects } from "./hooks/useProjects";
 import { useTheme } from "./hooks/useTheme";
@@ -46,7 +48,7 @@ import { isDirtyChord } from "./lib/heldKeys";
 import { filterByFuzzy, parseFuzzyQuery } from "./lib/fuzzyMatch";
 import { overridesFromSettings } from "./lib/inAppShortcuts";
 import type { DashboardFilter } from "./components/DashboardView";
-import { gitFetch, gitPull, gitPush, gitStash, getSettings, openInTerminal, openInFinder, openInVscode, onDragDropEnter, onDragDropLeave, onDragDropResult, logOperation } from "./lib/tauri";
+import { gitFetch, gitPull, gitPush, gitStash, getSettings, openInTerminal, openInFinder, openInVscode, onDragDropEnter, onDragDropLeave, onDragDropResult, onProjectsChanged, logOperation } from "./lib/tauri";
 import { useTranslation } from "react-i18next";
 import { Modal } from "./components/ui/primitives";
 
@@ -76,6 +78,13 @@ export default function App() {
     id: string;
     name: string;
   } | null>(null);
+  // Batch push/sync operations are batch-destructive per the backend policy
+  // catalogue, so they never run directly — a request parks them here until
+  // the OperationConfirmDialog is confirmed.
+  const [batchConfirm, setBatchConfirm] = useState<{
+    operation: "push_all" | "push_ahead" | "sync_all";
+    run: () => void;
+  } | null>(null);
   const [showSidebar, setShowSidebar] = useState(() => localStorage.getItem("showSidebar") === "true");
   // Sidebar visibility is plain mount-gating now — the View Transition API
   // (wired in handleToggleSidebar) captures old/new states and FLIPs the
@@ -89,6 +98,7 @@ export default function App() {
   const [taskWorkspacesOpen, setTaskWorkspacesOpen] = useState(false);
   const [conflictResolvePath, setConflictResolvePath] = useState<string | null>(null);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const [taskManagerOpen, setTaskManagerOpen] = useState(false);
   const [quickDiffOpen, setQuickDiffOpen] = useState(false);
   const [terminalPanelOpen, setTerminalPanelOpen] = useState(false);
   // FR6: bare-key navigation switch (loaded from settings below).
@@ -143,6 +153,18 @@ export default function App() {
   } = useProjects(toast, activeGroup);
 
   const { batchLoading, batchProgress, batchTotal, batchStalled, dismissBatch, fetchAll, pullAll, pushAll, pullBehind, pushAhead, syncAll } = useBatchOps(toast, refreshAll, activeGroup);
+
+  // Sensitive batch operations require confirmation no matter which entry
+  // point (header menu or command palette) triggers them.
+  const requestPushAll = useCallback(() => setBatchConfirm({ operation: "push_all", run: pushAll }), [pushAll]);
+  const requestPushAhead = useCallback(() => setBatchConfirm({ operation: "push_ahead", run: pushAhead }), [pushAhead]);
+  const requestSyncAll = useCallback(() => setBatchConfirm({ operation: "sync_all", run: syncAll }), [syncAll]);
+  const handleConfirmBatch = useCallback(async () => {
+    const pending = batchConfirm;
+    setBatchConfirm(null);
+    await pending?.run();
+  }, [batchConfirm]);
+  const handleCancelBatch = useCallback(() => setBatchConfirm(null), []);
 
   const { viewMode, setViewMode, settingsVersion, notifySettingsChanged, accentColor, setAccentColor } = useAppSettings(
     useCallback((msg: string) => toastRef.current.error(msg), [])
@@ -241,6 +263,26 @@ export default function App() {
 
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
+
+  // ── Live git changes from the filesystem watcher ──────────────────────
+  // The backend watcher (services/watcher.rs) debounces external git activity
+  // (stash / commit / checkout / …) into one `projects-changed` event naming
+  // the repos that changed. Refresh only those rows — never the whole list —
+  // and skip while hidden (the focus handler catches up on return).
+  useEffect(() => {
+    const unlisten = onProjectsChanged((paths) => {
+      if (document.hidden || paths.length === 0) return;
+      const changed = new Set(paths);
+      for (const p of projectsRef.current) {
+        if (changed.has(p.project.path)) void refreshProject(p.project.path);
+      }
+    });
+    return () => {
+      unlisten.then((f) => {
+        if (typeof f === "function") f();
+      });
+    };
+  }, [refreshProject]);
 
   // ── Auto-fetch on launch ─────────────────────────────────────────────
   // Fetches each project through the tracked per-project command so failures
@@ -456,6 +498,7 @@ export default function App() {
     notifySettingsChanged();
   }, [notifySettingsChanged]);
   const handleOpenShortcutsHelp = useCallback(() => setShortcutsHelpOpen(true), []);
+  const handleOpenTaskManager = useCallback(() => setTaskManagerOpen(true), []);
   const handleOpenQuickDiff = useCallback(() => setQuickDiffOpen(true), []);
   // Keyboard-driven counterparts: Cmd+/ and Cmd+D toggle, matching what the
   // chord already did in the old inline handler (open-only made it impossible
@@ -484,11 +527,15 @@ export default function App() {
   const handleBatchRun = useCallback(
     (script: { name: string; command: string }) => {
       setBatchPickerOpen(false);
-      for (const p of projects) {
+      // Scope to the active group, matching the other batch operations. Only in
+      // the "All projects" group (activeGroup === null) is `groupProjects` the
+      // full list, so the run applies to every project only there.
+      if (groupProjects.length === 0) return;
+      for (const p of groupProjects) {
         setRecentCommand(p.project.path, { name: script.name, command: script.command });
       }
       handleLaunchWorkspace(
-        projects.map((p) => ({
+        groupProjects.map((p) => ({
           cwd: p.project.path,
           projectTitle: p.project.name,
           title: script.name,
@@ -496,7 +543,7 @@ export default function App() {
         }))
       );
     },
-    [projects, handleLaunchWorkspace]
+    [groupProjects, handleLaunchWorkspace]
   );
   const handleToggleTerminalPanel = useCallback(() => setTerminalPanelOpen((v) => !v), []);
 
@@ -573,10 +620,11 @@ export default function App() {
       onExportImport: handleOpenExportImport,
       onBulkImport: handleOpenBulkImport,
       onSettings: handleOpenSettings,
+      onOpenTaskManager: handleOpenTaskManager,
       onExportArchive: handleOpenExportArchive,
       onFetchAll: fetchAll,
       onPullAll: pullAll,
-      onPushAll: pushAll,
+      onPushAll: requestPushAll,
       onQuickDiff: handleOpenQuickDiff,
       onThemeChange: setTheme,
       onViewModeChange: setViewMode,
@@ -727,12 +775,14 @@ export default function App() {
           const anyDialogOpen =
             dialogOpen ||
             confirmDelete !== null ||
+            batchConfirm !== null ||
             exportImportOpen ||
             exportArchiveOpen ||
             bulkImportOpen ||
             settingsOpen ||
             paletteOpen ||
             shortcutsHelpOpen ||
+            taskManagerOpen ||
             quickDiffOpen ||
             taskWorkspacesOpen ||
             conflictResolvePath !== null ||
@@ -743,12 +793,14 @@ export default function App() {
         }
         setDialogOpen(false);
         setConfirmDelete(null);
+        setBatchConfirm(null);
         setExportImportOpen(false);
         setExportArchiveOpen(false);
         setBulkImportOpen(false);
         setSettingsOpen(false);
         setPaletteOpen(false);
         setShortcutsHelpOpen(false);
+        setTaskManagerOpen(false);
         setQuickDiffOpen(false);
         setTaskWorkspacesOpen(false);
         setConflictResolvePath(null);
@@ -758,7 +810,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [handleCloseTerminalPanel, dialogOpen, confirmDelete, exportImportOpen, exportArchiveOpen, bulkImportOpen, settingsOpen, paletteOpen, shortcutsHelpOpen, quickDiffOpen, taskWorkspacesOpen, conflictResolvePath, batchPickerOpen, terminalPanelOpen]);
+  }, [handleCloseTerminalPanel, dialogOpen, confirmDelete, batchConfirm, exportImportOpen, exportArchiveOpen, bulkImportOpen, settingsOpen, paletteOpen, shortcutsHelpOpen, taskManagerOpen, quickDiffOpen, taskWorkspacesOpen, conflictResolvePath, batchPickerOpen, terminalPanelOpen]);
 
   // Project keyboard navigation (↑/↓/Enter/Space)
   useEffect(() => {
@@ -776,12 +828,14 @@ export default function App() {
         exportArchiveOpen ||
         bulkImportOpen ||
         shortcutsHelpOpen ||
+        taskManagerOpen ||
         quickDiffOpen ||
         taskWorkspacesOpen ||
         conflictResolvePath !== null ||
         batchPickerOpen ||
         terminalPanelOpen ||
-        confirmDelete
+        confirmDelete ||
+        batchConfirm
       )
         return;
 
@@ -815,7 +869,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [paletteOpen, dialogOpen, settingsOpen, exportImportOpen, exportArchiveOpen, bulkImportOpen, shortcutsHelpOpen, quickDiffOpen, taskWorkspacesOpen, conflictResolvePath, batchPickerOpen, terminalPanelOpen, confirmDelete, sortedProjects, focusIndex, refreshProject, bareKeysDisabled]);
+  }, [paletteOpen, dialogOpen, settingsOpen, exportImportOpen, exportArchiveOpen, bulkImportOpen, shortcutsHelpOpen, taskManagerOpen, quickDiffOpen, taskWorkspacesOpen, conflictResolvePath, batchPickerOpen, terminalPanelOpen, confirmDelete, batchConfirm, sortedProjects, focusIndex, refreshProject, bareKeysDisabled]);
 
   // Scroll focused project into view
   useEffect(() => {
@@ -1037,16 +1091,17 @@ export default function App() {
             onBulkImport={handleOpenBulkImport}
             onSettings={handleOpenSettings}
             onTaskWorkspaces={() => setTaskWorkspacesOpen(true)}
+            onOpenTaskManager={handleOpenTaskManager}
             onToggleCommandPalette={togglePalette}
             onToggleTerminal={handleToggleTerminalPanel}
             batchLoading={batchLoading}
             batchProgress={batchProgress}
             onFetchAll={fetchAll}
             onPullAll={pullAll}
-            onPushAll={pushAll}
+            onPushAll={requestPushAll}
             onPullBehind={pullBehind}
-            onPushAhead={pushAhead}
-            onSyncAll={syncAll}
+            onPushAhead={requestPushAhead}
+            onSyncAll={requestSyncAll}
             onRunCommandAll={handleRunCommandAll}
             behindCount={behindCount}
             aheadCount={aheadCount}
@@ -1127,6 +1182,19 @@ export default function App() {
         />
       </Suspense>
 
+      <OperationConfirmDialog
+        open={batchConfirm !== null}
+        operation={batchConfirm?.operation ?? "push_all"}
+        targets={[
+          {
+            path: activeGroup ?? "/",
+            label: activeGroup ? t("batchOps.groupScope") : t("batchOps.allProjects"),
+          },
+        ]}
+        onConfirm={handleConfirmBatch}
+        onCancel={handleCancelBatch}
+      />
+
       <Suspense fallback={null}>
         <ExportImportDialog
           open={exportImportOpen}
@@ -1160,7 +1228,7 @@ export default function App() {
       </Suspense>
 
       <Suspense fallback={null}>
-        <TaskWorkspaceDialog
+        <TaskWorkspaceSheet
           open={taskWorkspacesOpen}
           projects={projects}
           onClose={() => setTaskWorkspacesOpen(false)}
@@ -1177,6 +1245,14 @@ export default function App() {
           onError={(msg: string, rawError?: unknown) => toast.error(msg, undefined, rawError)}
           accentColor={accentColor}
           onAccentChange={setAccentColor}
+        />
+      </Suspense>
+
+      <Suspense fallback={null}>
+        <TaskManagerDialog
+          open={taskManagerOpen}
+          onClose={() => setTaskManagerOpen(false)}
+          onError={(msg: string) => toast.error(msg)}
         />
       </Suspense>
 
@@ -1227,9 +1303,9 @@ export default function App() {
       <Suspense fallback={null}>
         <ScriptPickerDialog
           open={batchPickerOpen}
-          projectPath={projects[0]?.project.path ?? ""}
-          projectTitle={t("app.allProjects")}
-          targets={projects.map((p) => ({ path: p.project.path, title: p.project.name }))}
+          projectPath={groupProjects[0]?.project.path ?? ""}
+          projectTitle={activeGroup ? t("batchOps.groupScope") : t("app.allProjects")}
+          targets={groupProjects.map((p) => ({ path: p.project.path, title: p.project.name }))}
           onRun={handleBatchRun}
           onClose={() => setBatchPickerOpen(false)}
         />

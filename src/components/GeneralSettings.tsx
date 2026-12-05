@@ -32,14 +32,10 @@ const VIEW_MODE_META: {
   labelKey:
     | "settings.general.viewCard"
     | "settings.general.viewList"
-    | "settings.general.viewCompact"
-    | "settings.general.viewTable"
     | "settings.general.viewDashboard";
 }[] = [
   { value: "card", labelKey: "settings.general.viewCard" },
   { value: "list", labelKey: "settings.general.viewList" },
-  { value: "compact", labelKey: "settings.general.viewCompact" },
-  { value: "table", labelKey: "settings.general.viewTable" },
   { value: "dashboard", labelKey: "settings.general.viewDashboard" },
 ];
 
@@ -313,6 +309,62 @@ export const GeneralSettings = memo(function GeneralSettings({ onError, accentCo
           />
         </button>
       </div>
+
+      {/* Reclaim idle terminals */}
+      <div className="flex items-center justify-between">
+        <div>
+          <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
+            {t("settings.general.idleReclaim")}
+          </div>
+          <div className="text-xs text-gray-500 dark:text-gray-400">
+            {t("settings.general.idleReclaimDesc")}
+          </div>
+        </div>
+        <button
+          role="switch"
+          aria-checked={settings.terminal_idle_reclaim ?? false}
+          aria-label={t("settings.general.idleReclaimAria")}
+          onClick={() => update("terminal_idle_reclaim", !(settings.terminal_idle_reclaim ?? false))}
+          className={`relative w-10 h-6 rounded-full transition-colors ${
+            settings.terminal_idle_reclaim
+              ? "bg-blue-600"
+              : "bg-gray-300 dark:bg-gray-600"
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+              settings.terminal_idle_reclaim ? "translate-x-4" : ""
+            }`}
+          />
+        </button>
+      </div>
+
+      {/* Idle timeout — only meaningful when reclaim is on */}
+      {settings.terminal_idle_reclaim && (
+        <div>
+          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+            {t("settings.general.idleTimeout")}
+          </label>
+          <input
+            type="number"
+            min="1"
+            max="1440"
+            step="1"
+            value={settings.terminal_idle_timeout_mins ?? 30}
+            onChange={(e) =>
+              update(
+                "terminal_idle_timeout_mins",
+                Math.min(1440, Math.max(1, parseInt(e.target.value) || 30))
+              )
+            }
+            aria-label={t("settings.general.idleTimeoutAria")}
+            className="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-400"
+          />
+          <p className="text-xs text-gray-400 mt-1">
+            {t("settings.general.idleTimeoutHint")}
+          </p>
+        </div>
+      )}
 
       {/* Disable bare-key navigation (Phase 2, FR6): J/K/Space stop
           navigating the project list. Arrow keys and Enter keep working,

@@ -39,6 +39,33 @@ function writeToPty(id: string, data: string) {
   api.terminalWrite(id, data).catch(() => {});
 }
 
+/**
+ * The tab another window last brought to the front. Read once on bootstrap so a
+ * freshly opened window adopts the shared selection instead of resetting every
+ * window to its own default. Degrades to "no shared selection" when the backend
+ * does not expose the command (partial test mocks).
+ */
+async function fetchSharedActive(): Promise<string | null> {
+  try {
+    return (await api.terminalGetActive?.()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tell the backend which tab is in front so it can broadcast the switch to the
+ * other windows. Best effort: a failure leaves this window's selection local
+ * rather than throwing out of an effect.
+ */
+function reportSharedActive(id: string) {
+  try {
+    api.terminalSetActive?.(id)?.catch(() => {});
+  } catch {
+    // Older/partial backend: selection stays local to this window.
+  }
+}
+
 function base64ToBytes(b64: string): Uint8Array {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
@@ -99,6 +126,12 @@ export function useTerminal() {
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const darkRef = useRef(false);
+  /**
+   * The active tab this window last announced to (or adopted from) the backend.
+   * Guards the reporting effect so adopting a broadcast does not echo it back
+   * as a fresh switch.
+   */
+  const reportedActiveRef = useRef<string | null>(null);
 
   /**
    * Reads the live session list from the backend. Previously fired once,
@@ -110,7 +143,13 @@ export function useTerminal() {
     setBootstrapError(null);
     try {
       const list = await api.terminalList();
-      setTabs((prev) => applySessions(prev, list));
+      // Adopt the tab another window already chose; only fall back to the
+      // local default (the last session) when nobody has reported one.
+      const sharedActive = await fetchSharedActive();
+      setTabs((prev) => {
+        const next = applySessions(prev, list);
+        return sharedActive != null ? setActive(next, sharedActive) : next;
+      });
     } catch (error) {
       setBootstrapError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -149,14 +188,33 @@ export function useTerminal() {
       setTabs((prev) => (prev.sessions.some((s) => s.id === id) ? setActive(prev, id) : prev));
     });
 
+    // Another window switched tabs: adopt the same tab so the built-in panel
+    // and the summoned window never disagree. Guarded on the session existing
+    // (a broadcast can arrive before this window's list has loaded).
+    const unlistenActive = listen<{ id: string }>("terminal-active", (event) => {
+      const id = event.payload.id;
+      setTabs((prev) => (prev.sessions.some((s) => s.id === id) ? setActive(prev, id) : prev));
+    });
+
     loadSessions();
 
     return () => {
       unlistenData.then((fn) => fn()).catch(() => {});
       unlistenSessions.then((fn) => fn()).catch(() => {});
       unlistenFocus.then((fn) => fn()).catch(() => {});
+      unlistenActive.then((fn) => fn()).catch(() => {});
     };
   }, []);
+
+  // Announce local switches so the backend can broadcast them to the other
+  // windows. Adopting a broadcast sets `reportedActiveRef` first-hand via the
+  // backend (a re-send is a no-op), so this never loops.
+  useEffect(() => {
+    const id = tabs.activeId;
+    if (id == null || id === reportedActiveRef.current) return;
+    reportedActiveRef.current = id;
+    reportSharedActive(id);
+  }, [tabs.activeId]);
 
   // Keep the readiness set in step with the session list: drop ids whose
   // session is gone (they can never be rendered again) and treat an already

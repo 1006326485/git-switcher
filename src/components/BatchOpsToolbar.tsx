@@ -49,7 +49,7 @@ export const BatchOpsToolbar = memo(function BatchOpsToolbar({ batchLoading, bat
       <button
         onClick={onFetchAll}
         disabled={!!batchLoading}
-        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50 active:scale-[0.98]"
+        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50"
       >
         <span className="shrink-0 w-5 h-5 flex items-center justify-center text-gray-400 dark:text-gray-500">
           {batchLoading === "fetch" ? (
@@ -70,7 +70,7 @@ export const BatchOpsToolbar = memo(function BatchOpsToolbar({ batchLoading, bat
       <button
         onClick={onPullAll}
         disabled={!!batchLoading}
-        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50 active:scale-[0.98]"
+        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50"
       >
         <span className="shrink-0 w-5 h-5 flex items-center justify-center text-gray-400 dark:text-gray-500">
           {batchLoading === "pull" ? (
@@ -92,7 +92,7 @@ export const BatchOpsToolbar = memo(function BatchOpsToolbar({ batchLoading, bat
       <button
         onClick={onPushAll}
         disabled={!!batchLoading}
-        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50 active:scale-[0.98]"
+        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50"
       >
         <span className="shrink-0 w-5 h-5 flex items-center justify-center text-gray-400 dark:text-gray-500">
           {batchLoading === "push" ? (
@@ -116,7 +116,7 @@ export const BatchOpsToolbar = memo(function BatchOpsToolbar({ batchLoading, bat
       <button
         onClick={onPullBehind}
         disabled={!!batchLoading}
-        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50 active:scale-[0.98]"
+        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50"
       >
         <span className="shrink-0 w-5 h-5 flex items-center justify-center text-gray-400 dark:text-gray-500">
           {batchLoading === "pull_behind" ? (
@@ -143,7 +143,7 @@ export const BatchOpsToolbar = memo(function BatchOpsToolbar({ batchLoading, bat
       <button
         onClick={onPushAhead}
         disabled={!!batchLoading}
-        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50 active:scale-[0.98]"
+        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50"
       >
         <span className="shrink-0 w-5 h-5 flex items-center justify-center text-gray-400 dark:text-gray-500">
           {batchLoading === "push_ahead" ? (
@@ -172,7 +172,7 @@ export const BatchOpsToolbar = memo(function BatchOpsToolbar({ batchLoading, bat
       <button
         onClick={onSyncAll}
         disabled={!!batchLoading}
-        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50 active:scale-[0.98]"
+        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50"
       >
         <span className="shrink-0 w-5 h-5 flex items-center justify-center text-gray-400 dark:text-gray-500">
           {batchLoading === "sync" ? (
@@ -197,7 +197,7 @@ export const BatchOpsToolbar = memo(function BatchOpsToolbar({ batchLoading, bat
       <button
         onClick={onRunCommand}
         disabled={!!batchLoading}
-        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50 active:scale-[0.98]"
+        className="w-full text-left px-3 py-2 text-sm flex items-center gap-3 transition-colors duration-150 hover:bg-[var(--surface-2)] text-gray-700 dark:text-gray-300 disabled:opacity-50"
       >
         <span className="shrink-0 w-5 h-5 flex items-center justify-center text-gray-400 dark:text-gray-500">
           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">

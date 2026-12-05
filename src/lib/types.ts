@@ -34,6 +34,8 @@ export interface BranchInfo {
   is_remote: boolean;
   is_merged: boolean;
   is_tag: boolean;
+  /** Committer timestamp (unix seconds) of the ref's tip commit; absent in older mocks. */
+  last_commit_timestamp?: number;
 }
 
 export interface GitStatus {
@@ -66,7 +68,7 @@ export interface ProjectStats {
 }
 
 export type Theme = "light" | "dark" | "system";
-export type ViewMode = "card" | "list" | "compact" | "table" | "dashboard";
+export type ViewMode = "card" | "list" | "dashboard";
 export type SortOption = "custom" | "name-asc" | "name-desc" | "modified" | "changes" | "branch";
 
 export interface LlmConfig {
@@ -120,8 +122,6 @@ export interface AppSettings {
   in_app_toggle_terminal?: string;
   in_app_view_card?: string;
   in_app_view_list?: string;
-  in_app_view_compact?: string;
-  in_app_view_table?: string;
   in_app_view_dashboard?: string;
   in_app_fetch_all?: string;
   in_app_open_settings?: string;
@@ -139,7 +139,42 @@ export interface AppSettings {
   disable_bare_key_navigation?: boolean;
   /** Hide the summoned terminal window as soon as it loses focus. */
   terminal_hide_on_blur: boolean;
+  /** Reclaim terminals left idle past their timeout (stops idle shells,
+   *  closes finished tabs). Off by default. */
+  terminal_idle_reclaim?: boolean;
+  /** Minutes a terminal must stay idle before it is reclaimed. */
+  terminal_idle_timeout_mins?: number;
   tray: TraySettings;
+}
+
+/** One row of the in-app task manager (Chrome-style resource monitor). */
+export interface TaskUsageRow {
+  id: string;
+  /** "terminal" (a shell + its job tree) | "app" (host process) | "webview" (render helpers). */
+  kind: "terminal" | "app" | "webview";
+  title: string;
+  pid: number | null;
+  /** CPU percent; may exceed 100 on multi-core machines. */
+  cpu: number;
+  /** Resident memory in bytes. */
+  memory: number;
+  processCount: number;
+  status: "running" | "exited";
+  /** Milliseconds since the tab last had input/output/selection; null when N/A. */
+  idleMs: number | null;
+  command: string | null;
+  /** Project this terminal belongs to; empty for app/webview rows. */
+  projectKey: string;
+  projectTitle: string;
+}
+
+export interface TaskSnapshot {
+  rows: TaskUsageRow[];
+  totalCpu: number;
+  totalMemory: number;
+  processCount: number;
+  sampledAtMs: number;
+  supported: boolean;
 }
 
 export interface CommitInfo {
@@ -167,6 +202,14 @@ export interface GitFileEntry {
   path: string;
   status: FileStatus;
   staged: boolean;
+  /** Present for submodule (gitlink) rows only. */
+  submodule?: {
+    /** The parent can stage this row (submodule HEAD moved vs the index). */
+    stageable: boolean;
+    /** Dirty content inside the submodule's own worktree — the parent's
+     *  index never sees it, so stage/stash here can never clear it. */
+    dirty_content: boolean;
+  };
 }
 
 export interface MergeResult {

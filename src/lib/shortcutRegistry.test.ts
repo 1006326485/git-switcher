@@ -48,9 +48,7 @@ describe("shortcutRegistry (Phase 1)", () => {
     expect(defaults).toMatchObject({
       viewCard: "CmdOrCtrl+1",
       viewList: "CmdOrCtrl+2",
-      viewCompact: "CmdOrCtrl+3",
-      viewTable: "CmdOrCtrl+4",
-      viewDashboard: "CmdOrCtrl+5",
+      viewDashboard: "CmdOrCtrl+3",
       fetchAll: "CmdOrCtrl+Shift+G",
       openSettings: "CmdOrCtrl+,",
       terminalSwitchGroupPrev: "CmdOrCtrl+ArrowUp",
@@ -66,8 +64,8 @@ describe("shortcutRegistry (Phase 1)", () => {
       terminalFocusInput: "",
       terminalClearScreen: "",
     });
-    // 12 original + 5 views + fetch-all + Settings + 11 terminal actions.
-    expect(inAppDefinitions()).toHaveLength(30);
+    // 12 original + 3 views + fetch-all + Settings + 11 terminal actions.
+    expect(inAppDefinitions()).toHaveLength(28);
     for (const def of inAppDefinitions()) {
       expect(def.rebindable).toBe(true);
       expect(def.settingsField).toMatch(/^in_app_/);
@@ -103,8 +101,6 @@ describe("shortcutRegistry (Phase 1)", () => {
     for (const id of [
       "viewCard",
       "viewList",
-      "viewCompact",
-      "viewTable",
       "viewDashboard",
       "fetchAll",
       "globalTerminal",

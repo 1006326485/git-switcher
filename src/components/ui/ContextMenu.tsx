@@ -13,6 +13,18 @@ export interface ContextMenuProps {
   edge?: number;
   minWidth?: number;
   restoreFocus?: boolean;
+  /**
+   * `menu` (default) is the ARIA menu the app uses for right-click menus: it
+   * exposes role="menu" and roving arrow-key focus across [role^=menuitem].
+   * `dialog` is for a panel of explanatory content plus its own controls — a
+   * confirmation, say. Announcing that as a menu would be a lie, and the arrow
+   * keys would have nothing to move between.
+   */
+  role?: "menu" | "dialog";
+  /** Dialog panels need an accessible name; ignored for menus. */
+  ariaLabel?: string;
+  /** Extra classes on the floating panel (padding, width…). */
+  panelClassName?: string;
 }
 
 type MenuPos = { top?: number; bottom?: number; left: number; maxHeight: number };
@@ -30,6 +42,9 @@ export function ContextMenu({
   edge = 8,
   minWidth = 200,
   restoreFocus = false,
+  role = "menu",
+  ariaLabel,
+  panelClassName = "",
 }: ContextMenuProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<MenuPos | null>(null);
@@ -114,6 +129,8 @@ export function ContextMenu({
         onClose();
         return;
       }
+      // A dialog panel owns its own tab order; arrow-key roving would fight it.
+      if (role !== "menu") return;
       const items = menuItems();
       const current = items.findIndex((el) => el === document.activeElement);
       if (e.key === "ArrowDown") {
@@ -141,7 +158,7 @@ export function ContextMenu({
       window.removeEventListener("resize", updatePos);
       window.removeEventListener("scroll", updatePos, true);
     };
-  }, [open, onClose, updatePos]);
+  }, [open, onClose, updatePos, role]);
 
   useLayoutEffect(() => {
     // `present` flips in the same commit as `open` (usePresence render-phase
@@ -179,11 +196,12 @@ export function ContextMenu({
   return createPortal(
     <div
       ref={panelRef}
-      role="menu"
+      role={role}
+      aria-label={ariaLabel}
       style={style}
-      className={`${pos?.bottom !== undefined ? "origin-bottom-left" : "origin-top-left"} bg-(--surface-1) border border-(--border-color) rounded-xl shadow-lg py-1.5 overflow-y-auto overscroll-contain ${closing ? popoverExitAnimation : popoverAnimation}`}
+      className={`${pos?.bottom !== undefined ? "origin-bottom-left" : "origin-top-left"} bg-(--surface-1) border border-(--border-color) rounded-xl shadow-lg overflow-y-auto overscroll-contain ${role === "menu" ? "py-1.5" : "p-3"} ${panelClassName} ${closing ? popoverExitAnimation : popoverAnimation}`}
     >
-      <div onClick={() => setTimeout(onClose, 0)}>{children}</div>
+      <div onClick={role === "menu" ? () => setTimeout(onClose, 0) : undefined}>{children}</div>
     </div>,
     document.body
   );

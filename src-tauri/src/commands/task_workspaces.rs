@@ -130,6 +130,13 @@ pub fn archive_task_workspace(id: String, db: State<'_, Database>) -> Result<(),
     db.archive_task_workspace(&id)
 }
 
+/// The counterpart to archiving. Archiving hid a workspace from the default
+/// list with no way back, so the only recovery was editing the database.
+#[tauri::command]
+pub fn unarchive_task_workspace(id: String, db: State<'_, Database>) -> Result<(), AppError> {
+    db.unarchive_task_workspace(&id)
+}
+
 #[tauri::command]
 pub fn add_task_workspace_project(
     workspace_id: String,

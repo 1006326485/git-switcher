@@ -80,7 +80,7 @@ function useContextMenu(): {
 1. **文本选择豁免**：`window.getSelection().toString()` 非空时不拦截右键（表格 / diff / log 需复制）。全局 `user-select: none`，仅 `select-text` 区域例外。
 2. **控件豁免**：`target.closest('button, input, textarea, a, [data-drag-handle], [role="button"]')` 命中则跳过。
    实现中该选择器提为常量 `ROW_MENU_SKIP`（`ProjectRowShell.tsx`），鼠标与键盘两条路径共用。
-   注：`[data-drag-handle]` 目前是死选择器——三个拖拽手柄（`ProjectList` / `ProjectCompact` / `ProjectCard`）都是 `<button>`，已被 `button` 覆盖。保留它作为防御，或后续给手柄补属性以消除该歧义。
+   注：`[data-drag-handle]` 目前是死选择器——两个拖拽手柄（`ProjectList` / `ProjectCard`）都是 `<button>`，已被 `button` 覆盖。保留它作为防御，或后续给手柄补属性以消除该歧义。
 3. **DnD 安全**：排序监听仅在独立手柄上，右键落在行体不触发排序。
 4. **键盘可达**：`Shift+F10` / `ContextMenu` 键等效打开。已在 5 个行根元素实现（`ProjectRowShell.tsx` 的 `onRowKeyDown`），复用 `ROW_MENU_SKIP`。
    注：规范原要求「聚焦对应 `data-project-index` 行」——键盘打开时已 focus 行元素自身；但**同步 `focusIndex` 状态（高亮 ring 跟随）尚未实现**，因它必须同时改 `ProjectGrid.tsx` 与 `App.tsx` 的状态归属，已列为 P2。
@@ -91,9 +91,9 @@ function useContextMenu(): {
 
 ## 3. 各处菜单规范
 
-### 3.1 项目行（Table / Grid / List / Compact / Card，5 视图统一）
+### 3.1 项目行（Grid / List / Card，3 视图统一）
 
-绑定位置：`ProjectTable` 的 `<tr>` 与虚拟化 row div、`ProjectListRow`、`ProjectCompactRow`、`ProjectCard`、Dashboard 行根 div。
+绑定位置：`ProjectListRow`、`ProjectCard`、Dashboard 行根 div。
 
 菜单定义数据化（`useProjectMenuGroups(detail, row)` 返回 `{group, items}`），kebab 与右键渲染同一份数据。
 
@@ -111,7 +111,7 @@ function useContextMenu(): {
 | 外观与元数据 | Set Color ▸ / Group ▸ / Edit Description / Notes / Edit Alias | `ColorPicker` `GroupAssignDropdown` `descEditTrigger++` `notesEditTrigger++` `setProjectAlias` |
 | ⚠️ 危险 | Remove Project | `row.handleRemove` → `api.removeProject`，必须接 `ConfirmDialog` |
 
-UI 细节：Compact 视图操作按钮 hover-only，右键是其主要可发现性补充。
+UI 细节：列表视图操作按钮 hover-only，右键是其主要可发现性补充。
 
 > **P2 待办**：「右键同步 `focusIndex`、ring 跟随光标」**未实现**。`focusIndex` 存在于 `App.tsx` 并经 `ProjectGrid.tsx` 单向下传，同步它需新增 `onFocusProject` 链路并改 `App.tsx`（该文件当前含第三方并发改动，风险过高故搁置）。
 
@@ -213,7 +213,7 @@ UI 细节：Compact 视图操作按钮 hover-only，右键是其主要可发现�
 4. **`gitCreateBranch` 不存在** —— 正确函数名是 `createBranch`；其余 15 个引用 API 均已核实存在。
 5. `.claude/CLAUDE.md` 的 "What's Not Implemented Yet" 已过期（worktree / blame / submodule 均已实现）。
 6. ~~**`src/components/GitOpsFileList.tsx` 是死代码**~~ → ✅ **已解决（选项 A：删除）**：全仓零 import，已连同只被它使用的 `filelist.*` 25 个 i18n 键一并移除（en/zh 同步），`ChipButton` 的注释同步更正。此前保留的合并思路（选项 B）被否决，理由：其优势能力 Blame / File History / Discard 已由 §3.2 的右键菜单提供，剩余的行内 diff 展开与 diff 统计**属于新功能而非重构**（Rust 侧无 `inline_diff`，需新增 patch 拉取与 `diffUtils` 客户端解析，且该组件零测试），应独立立项，不宜夹带在死代码清理中。
-7. ~~`ROW_MENU_SKIP` 中 `[data-drag-handle]` 为死选择器~~ ✅ **已解决**：grep 确认 4 处手柄（`DragHandle.tsx` / `ProjectList` / `ProjectCompact` / `ProjectCard`）**全部是 `<button>`**、全仓 0 处挂载该属性，已从 `ROW_MENU_SKIP` 移除。见 §2.6 规则 2。
+7. ~~`ROW_MENU_SKIP` 中 `[data-drag-handle]` 为死选择器~~ ✅ **已解决**：grep 确认 3 处手柄（`DragHandle.tsx` / `ProjectList` / `ProjectCard`）**全部是 `<button>`**、全仓 0 处挂载该属性，已从 `ROW_MENU_SKIP` 移除。见 §2.6 规则 2。
 8. ~~i18n 迁移并发进行中~~ ✅ **已解决**：i18n 禁区解除后全项目补齐 **47 个 key**（en 取值与原英文逐字节一致、zh 另译），11 个源文件完成替换；`GitOpsPanel.tsx` 的 2 项英文直写已接入 `panel.copyPath` / `panel.discardEllipsis`。迁移形态：`projectMenu.tsx` / `ProjectRowShell.tsx` / `ProjectContextMenu.tsx` 已为 `t("menu.item.*")`，资源在仓库根 `locales/en.json` 与 `locales/zh-CN.json`，测试经 `src/test/setup.ts` 的 `applyLanguageChoice("en")` 钉住英文。
 9. **WebView 自带菜单（Reload / Inspect Elements）** → ✅ **已解决**：Tauri 2.12 **没有**开关（已查 `@tauri-apps/cli/config.schema.json` 与 `tauri-2.12.0` crate 源码，均无 `contextMenu` 配置项），菜单由 WebView 自身提供，唯一抑制手段是取消 `contextmenu` 默认行为。已新建 `src/lib/contextMenuGuard.ts` 的 `installContextMenuGuard()`（捕获阶段监听），在 `src/main.tsx` 调用一次——**Vite 单入口、`main.tsx` 统一渲染两个窗口，故主窗口与终端窗口均覆盖**。设计：`input` / `textarea` / `select` / `contenteditable` **豁免**以保留原生 Cut/Copy/Paste（该菜单不含 Reload/Inspect，砍掉属体验倒退）；并已用测试证明阻止默认**不会**中断 React 层的自定义菜单处理器。6 条测试。**连带修复**：该 guard 同时废掉了 `useContextMenu` 里「有选区就早退，把浏览器菜单让给原生 Copy」这条规则的前提——原生菜单已被压制，早退等于**两边都不弹、用户一无所获**。终端是最先暴露的场景（xterm.js 的选区就存在 `window.getSelection()` 里，选中终端输出后右键标签即静默无反应），但**14 个面板都中招**（如选中提交信息后右键另一个提交）。已根治：删除 `useContextMenu` 的选区豁免与 `ignoreSelection` 选项（所有面板菜单均自带 Copy 项），并反转 `ContextMenu.test.tsx` 与 `TagManager.contextMenu.test.tsx` 中固化旧行为的两条用例。
 

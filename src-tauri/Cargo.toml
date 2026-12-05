@@ -43,9 +43,14 @@ futures-util = "0.3"
 grep = "0.3"
 portable-pty = "0.8"
 walkdir = "2"
+# Native filesystem watcher (FSEvents on macOS, inotify/RDCW elsewhere) used to
+# surface external `git` activity (stash/commit/checkout/…) in real time. See
+# services/watcher.rs for the performance/memory budget.
+notify = "6"
 tempfile = "3.27.0"
 # Read the OS locale for the "follow system" language preference.
 sys-locale = "0.3"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

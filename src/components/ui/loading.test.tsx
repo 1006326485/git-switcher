@@ -8,7 +8,7 @@ import {
   Spinner,
   useDelayedFlag,
 } from "./loading";
-import { SkeletonRow, SkeletonTable } from "./Skeleton";
+import { SkeletonRow } from "./Skeleton";
 
 describe("Spinner", () => {
   it("is decorative by default so a labelled control is not double-announced", () => {
@@ -96,13 +96,6 @@ describe("Skeleton", () => {
     // the card border along with the bars.
     const { container } = render(<SkeletonRow />);
     expect(container.querySelectorAll(".animate-pulse")).toHaveLength(0);
-  });
-
-  it("draws every column the real table has", () => {
-    const { container } = render(<SkeletonTable columns={9} />);
-    const headerBars = container.firstElementChild?.querySelectorAll(":scope > div")[0];
-    // 9 column bars + the trailing actions bar
-    expect(headerBars?.querySelectorAll('[aria-hidden="true"]').length).toBe(10);
   });
 });
 

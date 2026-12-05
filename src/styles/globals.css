@@ -28,10 +28,14 @@
   /* Motion curves
    * --ease-spring:    damped settle (Apple sheet feel) — position/layout moves
    * --ease-jelly:     overshooting wobble — pop-in entrances (tabs, chips, rail)
-   * --ease-out-soft:  restrained micro-interactions */
+   * --ease-out-soft:  restrained micro-interactions
+   * --ease-unified:   the one curve card expand/collapse (fold, card, view
+   *                   transition) shares — soft deceleration with a quiet
+   *                   settle instead of the tail-heavy spring above */
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-jelly: cubic-bezier(0.34, 1.56, 0.64, 1);
   --ease-out-soft: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --ease-unified: cubic-bezier(0.22, 0.9, 0.24, 1);
 
   /* Material chrome gradient endpoints — the whole window chrome (title
    * bar + menu bar + sidebar) paints one shared window-space ramp between
@@ -54,6 +58,26 @@
    * the strip scannable and makes ⌘←→ / click-to-scroll land predictably,
    * while the strip itself scrolls once the tabs no longer fit. */
   --term-tab-width: 11rem;
+
+  /* ═══ macOS component tokens ═══
+   *
+   * The stage panel is built from these, not from ad-hoc colour scales, so a
+   * theme change or an accessibility override lands in one place. Values follow
+   * the macOS control language: grouped boxes on a slightly recessed canvas,
+   * hairline separators instead of borders, one system-blue tint for every
+   * actionable thing, and a translucent material for anything that floats.
+   */
+  --mac-group-bg: rgb(255 255 255 / 0.72);      /* grouped box on a light canvas */
+  --mac-separator: rgb(0 0 0 / 0.07);           /* hairline between rows/groups  */
+  --mac-control-bg: rgb(0 0 0 / 0.045);         /* segmented track / quiet button */
+  --mac-control-active: rgb(255 255 255 / 0.96);/* selected segment on its track  */
+  --mac-text-primary: var(--color-gray-900);
+  --mac-text-secondary: rgb(60 60 67 / 0.6);    /* macOS secondaryLabel          */
+  --mac-text-tertiary: rgb(60 60 67 / 0.3);
+  --mac-tint: #007aff;                          /* systemBlue                    */
+  /* Card shadow: cards are grouped boxes, not modal surfaces — one faint
+   * 1px contact shadow plus a wide soft one, never a heavy drop shadow. */
+  --mac-card-shadow: 0 1px 1px rgb(16 24 40 / 0.04), 0 4px 14px -6px rgb(16 24 40 / 0.10);
 
   /* Semantic status — backgrounds */
   --status-modified-bg: var(--color-yellow-100);
@@ -96,6 +120,18 @@
   --panel-shadow: none;
 
   --tooltip-bg: #374151;
+
+  /* macOS component tokens, dark: the grouped box *lifts* off the canvas here
+   * (macOS does the same in Dark Mode) and separators turn white-on-black. */
+  --mac-group-bg: rgb(255 255 255 / 0.045);
+  --mac-separator: rgb(255 255 255 / 0.08);
+  --mac-control-bg: rgb(255 255 255 / 0.07);
+  --mac-control-active: rgb(255 255 255 / 0.16);
+  --mac-text-primary: var(--color-gray-100);
+  --mac-text-secondary: rgb(235 235 245 / 0.6);
+  --mac-text-tertiary: rgb(235 235 245 / 0.3);
+  --mac-tint: #0a84ff;                          /* systemBlue (dark appearance) */
+  --mac-card-shadow: none;
 
   /* Dark mode status — softer backgrounds, brighter text */
   --status-modified-bg: var(--color-yellow-900);
@@ -609,41 +645,27 @@ body {
  * In card view the trigger card itself takes the whole grid row
  * (`grid-column: 1 / -1`), so its Git Operations body stays inside the same
  * card — one card, one border — and the siblings in that row are pushed to
- * the following rows instead of being stretched. The card slides in from the
- * side it sits on (left-half cards → from the left, right-half → from the
- * right) while its body unfolds, both on the shared spring curve.
+ * the following rows instead of being stretched.
+ *
+ * Expand and collapse of the card itself are BOTH view transitions (see the
+ * Reflow section below), so the card does not get an entrance transform or
+ * opacity animation of its own: a transform on a view-transition-named
+ * element competes with the snapshot instead of adding to it. On the fallback
+ * path (older WebKit) the card fades in from the `cardExpandIn` keyframes'
+ * opacity end while its body unfolds, since there is no browser tween to
+ * carry it into place.
  */
-@keyframes cardExpandInFromLeft {
-  from {
-    opacity: 0;
-    transform: translateX(-48px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-@keyframes cardExpandInFromRight {
-  from {
-    opacity: 0;
-    transform: translateX(48px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
 /* Body unfold: the wrapper is a single-track grid at rest, so animating the
  * track from 0fr to 1fr grows the body to its content height without keeping
  * the (data-fetching) content mounted while collapsed. */
 @keyframes cardExpandIn {
   from {
     grid-template-rows: 0fr;
+    opacity: 0;
   }
   to {
     grid-template-rows: 1fr;
+    opacity: 1;
   }
 }
 
@@ -663,33 +685,42 @@ body {
 
 /* ═══ Card-View Reflow (View Transitions) ═══
  *
- * Collapsing releases the full-row span on the very first frame: the card
- * shrinks back to one column and the siblings it pushed down slide back into
- * their own slots. Those are two halves of one reflow, so instead of holding
- * the row open long enough to play a CSS animation on it, the DOM update is
- * wrapped in document.startViewTransition() and the browser interpolates
- * every moved box between the two states — that is the smooth "return to
- * place". The fold-in-place keyframes above remain the fallback for browsers
- * without view transitions (older WebKit).
+ * Expand and collapse both reflow the grid: the card takes (or releases) the
+ * full-row span and the siblings it pushes down (or frees) move between
+ * slots. Those are two halves of one reflow, so instead of holding the row
+ * open long enough to play a CSS animation on it, the DOM update is wrapped
+ * in document.startViewTransition() and the browser interpolates every moved
+ * box between the two states — expanding and collapsing then read as the
+ * same gesture in reverse. The fold-in-place keyframes above remain the
+ * fallback for browsers without view transitions (older WebKit) and for
+ * reduced motion.
+ *
+ * On expand the update callback also flips the body's first frame to 0fr
+ * (see modeExpand) so the snapshot is taken with the panel still folded and
+ * the body's own 0fr → 1fr animation plays after the snapshot — otherwise
+ * the captured "new" frame would already be fully open and the fold would
+ * never be seen.
  *
  * Class-driven only: nothing opts in automatically. */
 @view-transition {
   navigation: none;
 }
 
-/* Every element carrying a view-transition-name (the expanded card) animates
- * as its own group: position and size are tweened on the shared spring curve,
- * so the card lands softly instead of snapping to its slot. */
+/* Every element carrying a view-transition-name (every card, so its identity
+ * is stable across states) animates as its own group: position and size are
+ * tweened on the unified curve, so moved cards land softly instead of
+ * snapping to their slot. */
 ::view-transition-group(*) {
-  animation-duration: 320ms;
-  animation-timing-function: var(--ease-spring);
+  animation-duration: 260ms;
+  animation-timing-function: var(--ease-unified);
 }
 
-/* Named groups crossfade their content over the same 320ms, so a card whose
- * width just changed never shows a stretched or clipped intermediate frame. */
+/* Named groups crossfade their content over the same duration, so a card
+ * whose width just changed never shows a stretched or clipped intermediate
+ * frame. */
 ::view-transition-old(*),
 ::view-transition-new(*) {
-  animation-duration: 320ms;
+  animation-duration: 260ms;
 }
 
 /* The root group is suppressed on purpose: the card list already animates per
@@ -993,16 +1024,34 @@ body {
   .dark .app-panel.fixed {
     box-shadow: none;
   }
+
+  /* 材质压平后，半透明的分组底色会糊掉：换成实色 */
+  :root {
+    --mac-group-bg: var(--surface-1);
+  }
+
+  .dark {
+    --mac-group-bg: var(--surface-2);
+  }
 }
 
 /* Increased contrast: solid surfaces with defined borders */
 @media (prefers-contrast: more) {
   :root {
     --border-color: var(--color-gray-500);
+    /* 发丝线提到实色，分组边界不靠低透明度 */
+    --mac-separator: var(--color-gray-400);
+    --mac-text-secondary: var(--color-gray-700);
+    --mac-text-tertiary: var(--color-gray-600);
+    --mac-group-bg: var(--surface-1);
   }
 
   .dark {
     --border-color: rgb(156 163 175 / 0.8);
+    --mac-separator: rgb(209 213 219 / 0.7);
+    --mac-text-secondary: var(--color-gray-300);
+    --mac-text-tertiary: var(--color-gray-400);
+    --mac-group-bg: var(--surface-2);
   }
 
   .chrome,

@@ -6,8 +6,8 @@ import type { StashInfo } from "../lib/types";
 import { parseError } from "../lib/types";
 import { MenuItem, Modal } from "./ui/primitives";
 import { ContextMenu, MenuSeparator } from "./ui/ContextMenu";
+import { ConfirmPopover } from "./ui/ConfirmPopover";
 import { useContextMenu } from "../hooks/useContextMenu";
-import { OperationConfirmDialog } from "./OperationConfirmDialog";
 import { LoadingState } from "./ui/loading";
 
 interface StashManagerProps {
@@ -52,9 +52,17 @@ export const StashManager = memo(function StashManager({
   const [loadingIdx, setLoadingIdx] = useState<number | null>(null);
   const [stashMsg, setStashMsg] = useState("");
   const [includeUntracked, setIncludeUntracked] = useState(false);
-  const [confirmDrop, setConfirmDrop] = useState<number | null>(null);
+  // Dropping one entry is confirmed in a popover anchored to the pressed
+  // button (or to the row menu), not in a second modal over this one: see
+  // ui/ConfirmPopover.tsx for why. The point is captured from the press so
+  // the popover can align itself without a ref per row.
+  const [confirmDrop, setConfirmDrop] = useState<{
+    index: number;
+    x: number;
+    y: number;
+  } | null>(null);
   const [menuStash, setMenuStash] = useState<StashInfo | null>(null);
-  const { onContextMenu, close, menuProps } = useContextMenu();
+  const { anchor: menuAnchor, onContextMenu, close, menuProps } = useContextMenu();
 
   // Diff preview state
   const [showDiff, setShowDiff] = useState<Set<number>>(new Set());
@@ -160,7 +168,6 @@ export const StashManager = memo(function StashManager({
       setConfirmDrop(null);
     }
   }, [path, loadStashes, onRefresh, onSuccess, onError, t]);
-
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (e.key === "Enter" && stashMsg.trim()) {
@@ -215,7 +222,7 @@ export const StashManager = memo(function StashManager({
           <button
             onClick={handleStash}
             disabled={loadingIdx === -1}
-            className="px-4 py-2 rounded-lg text-sm font-medium bg-amber-100 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50 hover:bg-amber-200 dark:hover:bg-amber-900/40 disabled:opacity-50 transition-colors active:scale-[0.98]"
+            className="px-4 py-2 rounded-lg text-sm font-medium bg-amber-100 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50 hover:bg-amber-200 dark:hover:bg-amber-900/40 disabled:opacity-50 transition-colors"
           >
             {loadingIdx === -1 ? t("stash.stashing") : t("stash.stash")}
           </button>
@@ -257,7 +264,7 @@ export const StashManager = memo(function StashManager({
                     <button
                       onClick={() => handleToggleDiff(s.index)}
                       disabled={loadingDiff.has(s.index)}
-                      className={`px-2 py-1 rounded text-xs font-medium border transition-colors active:scale-[0.98] ${
+                      className={`px-2 py-1 rounded text-xs font-medium border transition-colors ${
                         showDiff.has(s.index)
                           ? "bg-gray-200 dark:bg-gray-600 text-gray-700 dark:text-gray-300 border-gray-300 dark:border-gray-500"
                           : "bg-[var(--surface-1)] text-gray-600 dark:text-gray-400 border-[var(--border-color)] hover:bg-gray-100 dark:hover:bg-gray-700"
@@ -269,7 +276,7 @@ export const StashManager = memo(function StashManager({
                     <button
                       onClick={() => handleApply(s.index)}
                       disabled={loadingIdx !== null}
-                      className="px-2 py-1 rounded text-xs font-medium bg-blue-100 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/50 hover:bg-blue-200 dark:hover:bg-blue-900/40 disabled:opacity-50 transition-colors active:scale-[0.98]"
+                      className="px-2 py-1 rounded text-xs font-medium bg-blue-100 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/50 hover:bg-blue-200 dark:hover:bg-blue-900/40 disabled:opacity-50 transition-colors"
                       title={t("stash.applyTitle")}
                     >
                       {t("stash.apply")}
@@ -277,15 +284,23 @@ export const StashManager = memo(function StashManager({
                     <button
                       onClick={() => handlePop(s.index)}
                       disabled={loadingIdx !== null}
-                      className="px-2 py-1 rounded text-xs font-medium bg-purple-100 dark:bg-purple-900/20 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/50 hover:bg-purple-200 dark:hover:bg-purple-900/40 disabled:opacity-50 transition-colors active:scale-[0.98]"
+                      className="px-2 py-1 rounded text-xs font-medium bg-purple-100 dark:bg-purple-900/20 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/50 hover:bg-purple-200 dark:hover:bg-purple-900/40 disabled:opacity-50 transition-colors"
                       title={t("stash.popTitle")}
                     >
                       {t("stash.pop")}
                     </button>
                     <button
-                      onClick={() => setConfirmDrop(s.index)}
+                      onClick={(e) => {
+                        // Anchor to the button's own box: align="end" puts the
+                        // popover's right edge under it, so it grows leftwards
+                        // into the list instead of off the modal.
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setConfirmDrop({ index: s.index, x: r.right, y: r.bottom });
+                      }}
                       disabled={loadingIdx !== null}
-                      className="px-2 py-1 rounded text-xs font-medium bg-red-100 dark:bg-red-900/20 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/50 hover:bg-red-200 dark:hover:bg-red-900/40 disabled:opacity-50 transition-colors active:scale-[0.98]"
+                      aria-haspopup="dialog"
+                      aria-expanded={confirmDrop?.index === s.index}
+                      className="px-2 py-1 rounded text-xs font-medium bg-red-100 dark:bg-red-900/20 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/50 hover:bg-red-200 dark:hover:bg-red-900/40 disabled:opacity-50 transition-colors"
                       title={t("stash.dropTitle")}
                     >
                       {t("stash.drop")}
@@ -324,18 +339,38 @@ export const StashManager = memo(function StashManager({
         <MenuItem label={t("stash.pop")} onClick={() => handlePop(menuStash.index)} />
         <MenuItem label={t("stash.copyMessage")} onClick={handleCopyMessage} />
         <MenuSeparator />
-        <MenuItem label={t("stash.drop")} danger onClick={() => setConfirmDrop(menuStash.index)} />
+        <MenuItem
+          label={t("stash.drop")}
+          danger
+          // Anchored where the row menu was opened: the menu itself is gone
+          // by the time the popover is read, so capture the point here.
+          onClick={() =>
+            setConfirmDrop({ index: menuStash.index, ...(menuAnchor ?? { x: 0, y: 0 }) })
+          }
+        />
       </ContextMenu>
     )}
-    {confirmDrop !== null && (
-      <OperationConfirmDialog
-        open
-        operation="git_stash_drop"
-        targets={[{ path, label: `stash@{${confirmDrop}}` }]}
-        onConfirm={() => handleDrop(confirmDrop)}
-        onCancel={() => setConfirmDrop(null)}
-      />
-    )}
+    {confirmDrop !== null &&
+      (() => {
+        const entry = stashList.find((s) => s.index === confirmDrop.index);
+        return (
+          <ConfirmPopover
+            open
+            anchor={{ x: confirmDrop.x, y: confirmDrop.y }}
+            title={t("panel.confirmDropTitle")}
+            item={{
+              headline: `stash@{${confirmDrop.index}}`,
+              detail: entry?.message || t("panel.dropNoMessage"),
+              consequence: t("panel.dropConsequence"),
+              recovery: t("panel.dropRecovery"),
+            }}
+            confirmLabel={t("panel.dropConfirm")}
+            pending={loadingIdx === confirmDrop.index}
+            onConfirm={() => handleDrop(confirmDrop.index)}
+            onCancel={() => setConfirmDrop(null)}
+          />
+        );
+      })()}
     </>
   );
 });

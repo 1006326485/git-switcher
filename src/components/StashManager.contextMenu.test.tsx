@@ -120,7 +120,8 @@ describe("StashManager stash row context menu", () => {
     await openRowMenu("wip latest");
     fireEvent.click(await screen.findByRole("menuitem", { name: "Drop" }));
 
-    expect(await screen.findByRole("button", { name: "Confirm" })).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Drop this stash?" });
+    expect(within(dialog).getByRole("button", { name: "Drop stash" })).toBeInTheDocument();
     expect(gitStashDrop).not.toHaveBeenCalled();
   });
 

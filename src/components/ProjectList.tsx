@@ -54,7 +54,7 @@ const ProjectListRow = memo(function ProjectListRow({ detail, sortable, projectI
               status.behind > 0 ? t("card.rowAriaBehind", { count: status.behind }) : "",
               status.ahead > 0 ? t("card.rowAriaAhead", { count: status.ahead }) : "",
             ].join("")}
-            className={`bg-[var(--surface-1)] border border-[var(--border-color)] rounded-xl shadow-sm dark:shadow-none dark:ring-1 dark:ring-white/5 hover:shadow-md dark:hover:ring-white/10 hover:-translate-y-px transition-all duration-150 relative overflow-hidden ${isDragging ? "z-50 shadow-lg dark:ring-2 dark:ring-[var(--accent)]/30 ring-2 ring-[var(--accent)]/20" : ""} ${isFocused ? "ring-2 ring-blue-500 dark:ring-blue-400" : ""}`}
+            className={`bg-[var(--surface-1)] border border-[var(--border-color)] rounded-xl shadow-sm dark:shadow-none dark:ring-1 dark:ring-white/5 hover:shadow-md dark:hover:ring-white/10 transition-[box-shadow,border-color] duration-150 relative overflow-hidden ${isDragging ? "z-50 shadow-lg dark:ring-2 dark:ring-[var(--accent)]/30 ring-2 ring-[var(--accent)]/20" : ""} ${isFocused ? "ring-2 ring-blue-500 dark:ring-blue-400" : ""}`}
           >
             {/* Color stripe */}
             {project.color && (() => {

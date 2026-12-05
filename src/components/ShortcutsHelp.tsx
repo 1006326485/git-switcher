@@ -48,8 +48,6 @@ type ShortcutDescriptionKey =
   | "shortcuts.view.focusSearch"
   | "shortcuts.view.card"
   | "shortcuts.view.list"
-  | "shortcuts.view.compact"
-  | "shortcuts.view.table"
   | "shortcuts.view.dashboard"
   | "shortcuts.terminal.switchGroup"
   | "shortcuts.terminal.switchTab"

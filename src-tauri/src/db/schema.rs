@@ -798,8 +798,14 @@ impl Database {
     ) -> Result<Vec<TaskWorkspace>, AppError> {
         self.with_conn(|conn| {
             let query = if include_archived {
+                // Archived last, then most-recently-used. Ordering by the raw
+                // `status` string put 'active' before 'archived' by luck of the
+                // alphabet; spelling the rank out keeps archived work parked at
+                // the bottom whatever the status values become.
                 "SELECT id, name, description, status, created_at, updated_at, last_opened_at
-                 FROM task_workspaces ORDER BY status, COALESCE(last_opened_at, updated_at) DESC"
+                 FROM task_workspaces
+                 ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END,
+                          COALESCE(last_opened_at, updated_at) DESC"
             } else {
                 "SELECT id, name, description, status, created_at, updated_at, last_opened_at
                  FROM task_workspaces WHERE status = 'active'
@@ -849,6 +855,23 @@ impl Database {
                     params![id],
                 )
                 .map_err(|e| AppError::Database(format!("Failed to archive task workspace: {}", e)))?;
+            if affected == 0 {
+                return Err(AppError::NotFound("Task workspace not found".to_string()));
+            }
+            Ok(())
+        })
+    }
+
+    /// Archives are a reversible state, not a delete: restoring puts the row
+    /// back in the default (`status = 'active'`) view it was filtered out of.
+    pub fn unarchive_task_workspace(&self, id: &str) -> Result<(), AppError> {
+        self.with_conn(|conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE task_workspaces SET status = 'active', updated_at = datetime('now') WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| AppError::Database(format!("Failed to restore task workspace: {}", e)))?;
             if affected == 0 {
                 return Err(AppError::NotFound("Task workspace not found".to_string()));
             }

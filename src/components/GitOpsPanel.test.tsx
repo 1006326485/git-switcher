@@ -6,6 +6,7 @@ import { CARD_EXPAND_MS } from "./ui/primitives";
 import { gitGetFiles, gitPush, gitStashList } from "../lib/tauri";
 
 vi.mock("../lib/tauri", () => ({
+  onProjectsChanged: vi.fn(() => Promise.resolve(() => {})),
   gitGetFiles: vi.fn().mockResolvedValue([]),
   gitStashList: vi.fn().mockResolvedValue([]),
   gitGetStagedDiff: vi.fn().mockResolvedValue(""),

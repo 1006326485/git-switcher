@@ -510,7 +510,7 @@ const ActionButtons = memo(function ActionButtons({
           onClick={row.handleRunRecentCommand}
           aria-label={t("row.buttons.run", { command: row.recent.command })}
           title={t("row.buttons.run", { command: row.recent.command })}
-          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 hover:text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 active:scale-[0.95]"
+          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 hover:text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-900/20"
         >
           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
             <path d="M4.25 2.43a.75.75 0 011.12-.65l7.75 5.57a.75.75 0 010 1.3l-7.75 5.57a.75.75 0 01-1.12-.65V2.43z" />
@@ -523,7 +523,7 @@ const ActionButtons = memo(function ActionButtons({
           disabled={fetching}
           aria-label={t("row.buttons.fetch")}
           title={t("row.buttons.fetchTitle")}
-          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 disabled:opacity-30 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20 active:scale-[0.95]"
+          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 disabled:opacity-30 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20"
         >
           {fetching ? (
             <Spinner size="xs" />
@@ -540,7 +540,7 @@ const ActionButtons = memo(function ActionButtons({
           disabled={pulling}
           aria-label={t("row.buttons.pull")}
           title={t("row.buttons.pullTitle")}
-          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 disabled:opacity-30 hover:text-green-500 hover:bg-green-50 dark:hover:bg-green-900/20 active:scale-[0.95]"
+          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 disabled:opacity-30 hover:text-green-500 hover:bg-green-50 dark:hover:bg-green-900/20"
         >
           {pulling ? (
             <Spinner size="xs" />
@@ -558,7 +558,7 @@ const ActionButtons = memo(function ActionButtons({
           disabled={pushing}
           aria-label={t("row.buttons.push")}
           title={t("row.buttons.pushTitle")}
-          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 disabled:opacity-30 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20 active:scale-[0.95]"
+          className="p-1.5 rounded-lg text-gray-400 opacity-50 hover:opacity-100 transition-all duration-150 disabled:opacity-30 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20"
         >
           {pushing ? (
             <Spinner size="xs" />
@@ -586,7 +586,7 @@ const ActionButtons = memo(function ActionButtons({
           <button
             type="button"
             title={t("row.color.title")}
-            className="p-1.5 rounded-lg opacity-50 hover:opacity-100 transition-all duration-150 hover:bg-gray-50 dark:hover:bg-gray-700/50 active:scale-[0.95]"
+            className="p-1.5 rounded-lg opacity-50 hover:opacity-100 transition-all duration-150 hover:bg-gray-50 dark:hover:bg-gray-700/50"
           >
             <span className={`block w-3.5 h-3.5 rounded-full ${colorBg} transition-colors`} />
           </button>

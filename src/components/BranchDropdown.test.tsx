@@ -96,6 +96,58 @@ describe("BranchDropdown current branch ordering", () => {
   });
 });
 
+describe("BranchDropdown recency ordering", () => {
+  beforeEach(() => {
+    class ObserverStub {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    window.ResizeObserver = ObserverStub as unknown as typeof ResizeObserver;
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+
+  // Default order is "most recently committed first", so the branches a
+  // developer is actively using surface above alphabetically-earlier ones.
+  const byDate: BranchInfo[] = [
+    { name: "main", is_current: true, is_remote: false, is_merged: true, is_tag: false, last_commit_timestamp: 100 },
+    { name: "alpha", is_current: false, is_remote: false, is_merged: false, is_tag: false, last_commit_timestamp: 300 },
+    { name: "zeta", is_current: false, is_remote: false, is_merged: false, is_tag: false, last_commit_timestamp: 200 },
+    { name: "origin/alpha", is_current: false, is_remote: true, is_merged: false, is_tag: false, last_commit_timestamp: 500 },
+    { name: "origin/zeta", is_current: false, is_remote: true, is_merged: false, is_tag: false, last_commit_timestamp: 400 },
+  ];
+
+  it("orders each group by most recent commit, current branch still leading Local", () => {
+    render(<BranchDropdown currentBranch="main" branches={byDate} onSwitch={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /branch: main/i }));
+
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+      expect.stringContaining("main"),
+      expect.stringContaining("alpha"),
+      expect.stringContaining("zeta"),
+      expect.stringContaining("origin/alpha"),
+      expect.stringContaining("origin/zeta"),
+    ]);
+  });
+
+  it("keeps fuzzy relevance order while searching, ignoring recency", () => {
+    // Both are local; the exact match has the OLDER commit. Recency must not
+    // reorder the results while a query is active.
+    const localPair: BranchInfo[] = [
+      { name: "main", is_current: true, is_remote: false, is_merged: true, is_tag: false, last_commit_timestamp: 100 },
+      { name: "zeta", is_current: false, is_remote: false, is_merged: false, is_tag: false, last_commit_timestamp: 100 },
+      { name: "azeta-x", is_current: false, is_remote: false, is_merged: false, is_tag: false, last_commit_timestamp: 999 },
+    ];
+    render(<BranchDropdown currentBranch="main" branches={localPair} onSwitch={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /branch: main/i }));
+    const search = screen.getByRole("textbox", { name: /search/i });
+
+    fireEvent.change(search, { target: { value: "zeta" } });
+    // "zeta" is the exact match and leads even though "azeta-x" is newer.
+    expect(screen.getAllByRole("option")[0]).toHaveTextContent("zeta");
+  });
+});
+
 describe("BranchDropdown long branch names", () => {
   // Regression: the compact terminal pill clamps at max-w-40 and the popover
   // keeps the trigger's width (min 280px), so a long branch used to lose its

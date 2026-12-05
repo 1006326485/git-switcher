@@ -21,6 +21,7 @@ interface Actions {
   onExportImport: () => void;
   onBulkImport: () => void;
   onSettings: () => void;
+  onOpenTaskManager: () => void;
   onExportArchive: (projectPath: string) => void;
   onFetchAll: () => void;
   onPullAll: () => void;
@@ -232,24 +233,10 @@ export function useCommandPalette(
         action: () => actions.onViewModeChange("list"),
       },
       {
-        id: "view-compact",
-        label: t("cmd.compactView"),
-        category: t("cmd.catView"),
-        shortcut: "⌘3",
-        action: () => actions.onViewModeChange("compact"),
-      },
-      {
-        id: "view-table",
-        label: t("cmd.tableView"),
-        category: t("cmd.catView"),
-        shortcut: "⌘4",
-        action: () => actions.onViewModeChange("table"),
-      },
-      {
         id: "view-dashboard",
         label: t("cmd.dashboardView"),
         category: t("cmd.catView"),
-        shortcut: "⌘5",
+        shortcut: "⌘3",
         action: () => actions.onViewModeChange("dashboard"),
       },
 
@@ -364,6 +351,13 @@ export function useCommandPalette(
         label: t("cmd.settings"),
         category: t("cmd.catApp"),
         action: actions.onSettings,
+      },
+      {
+        id: "task-manager",
+        label: t("cmd.taskManager"),
+        category: t("cmd.catApp"),
+        description: t("cmd.taskManagerDesc"),
+        action: actions.onOpenTaskManager,
       },
 
       // Run (saved commands and project scripts)

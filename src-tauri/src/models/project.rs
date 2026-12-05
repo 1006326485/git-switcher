@@ -84,6 +84,11 @@ pub struct BranchInfo {
     pub is_merged: bool,
     #[serde(default)]
     pub is_tag: bool,
+    /// Committer timestamp (unix seconds) of the ref's tip commit. The branch
+    /// picker orders by recency, so the most recently used branches surface
+    /// first. Absent for refs whose tip cannot be resolved.
+    #[serde(default)]
+    pub last_commit_timestamp: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +165,25 @@ pub struct GitFileEntry {
     pub path: String,
     pub status: FileStatus,
     pub staged: bool,
+    /// Set for submodule (gitlink) rows: what kind of change the row carries.
+    /// Absent for regular files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submodule: Option<SubmoduleChange>,
+}
+
+/// How a submodule row breaks down. A submodule can have both at once: new
+/// commits the parent can record, and dirty content it cannot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SubmoduleChange {
+    /// The parent repo can stage this row: the submodule HEAD differs from
+    /// the gitlink recorded in the index (or the submodule was added/removed
+    /// in the worktree).
+    pub stageable: bool,
+    /// Dirty content inside the submodule's own worktree (modified/staged/
+    /// untracked files in there). Invisible to the parent's index — staging
+    /// or stashing from the parent can never clear it, so the UI must not
+    /// offer those actions for this row.
+    pub dirty_content: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

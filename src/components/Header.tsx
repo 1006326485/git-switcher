@@ -58,6 +58,7 @@ interface HeaderProps {
   onBulkImport: () => void;
   onSettings: () => void;
   onTaskWorkspaces: () => void;
+  onOpenTaskManager: () => void;
   onToggleCommandPalette: () => void;
   onToggleTerminal: () => void;
   batchLoading: string | null;
@@ -92,11 +93,9 @@ interface HeaderProps {
 const DEFAULT_SHORTCUTS_HELP_HOTKEY = DEFAULT_IN_APP_SHORTCUTS.shortcutsHelp;
 const DEFAULT_TERMINAL_HOTKEY = DEFAULT_IN_APP_SHORTCUTS.toggleTerminal;
 
-const viewOptions: { value: ViewMode; icon: string; labelKey: "header.viewMode.card" | "header.viewMode.list" | "header.viewMode.compact" | "header.viewMode.table" | "header.viewMode.dashboard" }[] = [
+const viewOptions: { value: ViewMode; icon: string; labelKey: "header.viewMode.card" | "header.viewMode.list" | "header.viewMode.dashboard" }[] = [
   { value: "card", icon: "⊞", labelKey: "header.viewMode.card" },
   { value: "list", icon: "☰", labelKey: "header.viewMode.list" },
-  { value: "compact", icon: "≡", labelKey: "header.viewMode.compact" },
-  { value: "table", icon: "▦", labelKey: "header.viewMode.table" },
   { value: "dashboard", icon: "📊", labelKey: "header.viewMode.dashboard" },
 ];
 
@@ -135,6 +134,7 @@ export const Header = memo(function Header({
   onBulkImport,
   onSettings,
   onTaskWorkspaces,
+  onOpenTaskManager,
   onToggleCommandPalette,
   onToggleTerminal,
   batchLoading,
@@ -241,7 +241,7 @@ export const Header = memo(function Header({
                 <button
                   key={f.id}
                   onClick={() => onFilterChange(f.id)}
-                  className={`press px-3 py-1 text-xs rounded-full transition-all active:scale-[0.97] whitespace-nowrap flex items-center ${
+                  className={`press px-3 py-1 text-xs rounded-full transition-all whitespace-nowrap flex items-center ${
                     active
                       ? "bg-[var(--accent)] text-white"
                       : "border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800"
@@ -340,7 +340,7 @@ export const Header = memo(function Header({
           <button
             onClick={onAddProject}
             aria-label={t("header.actions.addProject")}
-            className="h-8 px-3 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] active:scale-[0.98] text-white text-sm font-medium transition-all duration-150 flex items-center gap-1.5 shadow-sm shadow-blue-600/20"
+            className="h-8 px-3 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-medium transition-all duration-150 flex items-center gap-1.5 shadow-sm shadow-blue-600/20"
           >
             <PlusIcon />
             <span className="hidden sm:inline">{t("header.actions.add")}</span>
@@ -393,25 +393,42 @@ export const Header = memo(function Header({
               />
             </div>
             <div className="2xl:hidden">
-              {viewOptions.map((option) => (
-                <MenuItem
-                  key={option.value}
-                  icon={<span>{option.icon}</span>}
-                  label={t("header.viewMode.menuLabel", { label: t(option.labelKey) })}
-                  selected={viewMode === option.value}
-                  onClick={() => onViewModeChange(option.value)}
+              <div
+                className="px-2 pt-1.5 pb-1"
+                // Like the theme control below, switching view mode repaints the
+                // menu live; it is a control, not a selection, so keep it open.
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-1 pb-1 text-xs font-medium text-gray-500 dark:text-gray-400">
+                  {t("header.viewMode.ariaLabel")}
+                </div>
+                <SegmentedControl
+                  options={viewOptions.map((o) => ({ ...o, label: t(o.labelKey) }))}
+                  value={viewMode}
+                  onChange={onViewModeChange}
+                  ariaLabel={t("header.viewMode.ariaLabel")}
+                  fill
+                  showLabels
                 />
-              ))}
+              </div>
               <div className="border-t border-gray-100 dark:border-gray-700 my-1" />
-              {themeOptions.map((option) => (
-                <MenuItem
-                  key={option.value}
-                  icon={<span>{option.icon}</span>}
-                  label={t("header.theme.menuLabel", { label: t(option.labelKey) })}
-                  selected={theme === option.value}
-                  onClick={() => onThemeChange(option.value)}
+              <div
+                className="px-2 pt-1.5 pb-1"
+                // Choosing a theme adjusts the menu's own surface live, so it
+                // must not dismiss the panel like a menu selection would.
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-1 pb-1 text-xs font-medium text-gray-500 dark:text-gray-400">
+                  {t("header.theme.ariaLabel")}
+                </div>
+                <SegmentedControl
+                  options={themeOptions.map((o) => ({ ...o, label: t(o.labelKey) }))}
+                  value={theme}
+                  onChange={onThemeChange}
+                  ariaLabel={t("header.theme.ariaLabel")}
+                  fill
                 />
-              ))}
+              </div>
               <div className="border-t border-gray-100 dark:border-gray-700 my-1" />
             </div>
             <div className="border-t border-gray-100 dark:border-gray-700 my-1" />
@@ -420,6 +437,12 @@ export const Header = memo(function Header({
               label={t("header.menu.taskWorkspaces")}
               description={t("header.menu.taskWorkspacesDesc")}
               onClick={onTaskWorkspaces}
+            />
+            <MenuItem
+              icon="▦"
+              label={t("header.menu.taskManager")}
+              description={t("header.menu.taskManagerDesc")}
+              onClick={onOpenTaskManager}
             />
             <MenuItem
               icon={

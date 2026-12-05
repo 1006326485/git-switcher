@@ -60,6 +60,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .manage(bg_service)
         .manage(commands::NotificationStore::new())
         .manage(commands::TerminalManager::default())
+        .manage(commands::terminal::ResourceMonitor::default())
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             // ── Tray icon; the menu is built dynamically (see commands/tray) ──
@@ -250,6 +251,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }));
                                     if has_imports {
                                         commands::rebuild(&app_handle);
+                                        // Begin watching the freshly imported
+                                        // projects immediately.
+                                        if let Some(w) = app_handle
+                                            .try_state::<crate::services::ProjectWatcher>()
+                                        {
+                                            w.reconcile(&db);
+                                        }
                                     }
                                 }
                                 tauri::DragDropEvent::Leave => {
@@ -262,10 +270,38 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // ── Filesystem watcher: real-time external git changes ────────
+            // One shared OS watcher for every project; reconciled with the DB
+            // list on startup, project add/remove and each list refresh. Emits
+            // a debounced `projects-changed` event (see services/watcher.rs).
+            let project_watcher = crate::services::ProjectWatcher::new(app.handle().clone());
+            project_watcher.reconcile(&database);
+            app.manage(project_watcher);
+
             // ── Background refresh service ────────────────────────────────
             let bg = app.state::<BackgroundService>();
             let db_arc = Arc::new(database.clone());
             bg.start(app.handle().clone(), db_arc);
+
+            // ── Idle terminal reaper ──────────────────────────────────────
+            // Periodically reclaim terminals left idle past the user's
+            // configured timeout. The tick only decides how often we look;
+            // `reap_idle_if_enabled` is a no-op while the setting is off, so
+            // this never touches a session the user has not opted into.
+            let reaper_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval(std::time::Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let handle = reaper_handle.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        crate::commands::terminal::reap_idle_if_enabled(&handle);
+                    })
+                    .await;
+                }
+            });
 
             // ── Listen for background-refresh-done to update tray tooltip ─
             let tray_clone = tray.clone();
@@ -468,6 +504,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_task_workspace,
             commands::update_task_workspace,
             commands::archive_task_workspace,
+            commands::unarchive_task_workspace,
             commands::add_task_workspace_project,
             commands::remove_task_workspace_project,
             commands::update_task_workspace_entry,
@@ -495,12 +532,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Terminal
             commands::terminal_open,
             commands::terminal_list,
+            commands::terminal_get_active,
+            commands::terminal_set_active,
             commands::terminal_reorder,
             commands::terminal_set_title,
             commands::terminal_write,
             commands::terminal_resize,
             commands::terminal_close,
             commands::terminal_window_dismiss,
+            commands::task_manager_snapshot,
         ])
         .build(tauri::generate_context!())?;
     app.run(|app, event| {

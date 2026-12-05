@@ -150,7 +150,7 @@ export const AddProjectDialog = memo(function AddProjectDialog({
                 />
                 <button
                   onClick={handlePickInitPath}
-                  className="px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-2)] hover:bg-gray-200 dark:hover:bg-gray-600 text-sm transition-colors duration-150 active:scale-[0.98]"
+                  className="px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-2)] hover:bg-gray-200 dark:hover:bg-gray-600 text-sm transition-colors duration-150"
                 >
                   {t("addProject.browse")}
                 </button>
@@ -172,7 +172,7 @@ export const AddProjectDialog = memo(function AddProjectDialog({
             <button
               onClick={handleInit}
               disabled={loading || !initPath || !initName}
-              className="w-full px-4 py-2.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:bg-gray-400 text-white font-medium text-sm transition-colors duration-150 active:scale-[0.98]"
+              className="w-full px-4 py-2.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:bg-gray-400 text-white font-medium text-sm transition-colors duration-150"
             >
               {loading ? t("addProject.creating") : t("addProject.initRepo")}
             </button>

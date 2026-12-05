@@ -8,6 +8,7 @@ import TerminalWindowApp from "./TerminalWindowApp";
 import { windowKindFromSearch } from "./lib/windowRoute";
 import { syncLanguageFromSettings } from "./hooks/useLanguage";
 import "./styles/globals.css";
+import "./styles/macos.css";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { installContextMenuGuard } from "./lib/contextMenuGuard";
 import { installSpellingPolicy } from "./lib/spellingPolicy";

@@ -14,9 +14,11 @@ pub enum Theme {
 pub enum ViewMode {
     #[default]
     Card,
+    // Legacy "compact"/"table" values (from settings.json written before those
+    // views were removed) deserialize to List — the closest surviving layout —
+    // so an old settings file is migrated instead of failing to load.
+    #[serde(alias = "compact", alias = "table")]
     List,
-    Compact,
-    Table,
     Dashboard,
 }
 
@@ -248,12 +250,6 @@ pub struct AppSettings {
     /// In-app shortcut: list view.
     #[serde(default = "default_in_app_view_list")]
     pub in_app_view_list: String,
-    /// In-app shortcut: compact view.
-    #[serde(default = "default_in_app_view_compact")]
-    pub in_app_view_compact: String,
-    /// In-app shortcut: table view.
-    #[serde(default = "default_in_app_view_table")]
-    pub in_app_view_table: String,
     /// In-app shortcut: dashboard view.
     #[serde(default = "default_in_app_view_dashboard")]
     pub in_app_view_dashboard: String,
@@ -305,6 +301,16 @@ pub struct AppSettings {
     /// Hide the summoned terminal window as soon as it loses focus.
     #[serde(default)]
     pub terminal_hide_on_blur: bool,
+    /// Reclaim idle terminals: stop a shell that has shown no activity for
+    /// `terminal_idle_timeout_mins` **and** is sitting at its prompt with no
+    /// running child process, and close finished (exited) tabs left untouched
+    /// for the same period. Shells still running a command (ssh, an editor, a
+    /// dev server…) are never stopped. Off by default.
+    #[serde(default)]
+    pub terminal_idle_reclaim: bool,
+    /// Minutes a terminal must stay idle before `terminal_idle_reclaim` acts.
+    #[serde(default = "default_terminal_idle_timeout_mins")]
+    pub terminal_idle_timeout_mins: u32,
     #[serde(default)]
     pub tray: TraySettings,
 }
@@ -334,8 +340,6 @@ impl Default for AppSettings {
             in_app_toggle_terminal: default_in_app_toggle_terminal(),
             in_app_view_card: default_in_app_view_card(),
             in_app_view_list: default_in_app_view_list(),
-            in_app_view_compact: default_in_app_view_compact(),
-            in_app_view_table: default_in_app_view_table(),
             in_app_view_dashboard: default_in_app_view_dashboard(),
             in_app_fetch_all: default_in_app_fetch_all(),
             in_app_open_settings: default_in_app_open_settings(),
@@ -352,6 +356,8 @@ impl Default for AppSettings {
             in_app_terminal_clear_screen: String::new(),
             disable_bare_key_navigation: false,
             terminal_hide_on_blur: false,
+            terminal_idle_reclaim: false,
+            terminal_idle_timeout_mins: default_terminal_idle_timeout_mins(),
             tray: TraySettings::default(),
         }
     }
@@ -359,6 +365,10 @@ impl Default for AppSettings {
 
 pub fn default_terminal_hotkey() -> String {
     "CmdOrCtrl+Shift+`".to_string()
+}
+
+pub fn default_terminal_idle_timeout_mins() -> u32 {
+    30
 }
 
 pub fn default_in_app_add_project() -> String {
@@ -455,16 +465,8 @@ pub fn default_in_app_view_list() -> String {
     "CmdOrCtrl+2".to_string()
 }
 
-pub fn default_in_app_view_compact() -> String {
-    "CmdOrCtrl+3".to_string()
-}
-
-pub fn default_in_app_view_table() -> String {
-    "CmdOrCtrl+4".to_string()
-}
-
 pub fn default_in_app_view_dashboard() -> String {
-    "CmdOrCtrl+5".to_string()
+    "CmdOrCtrl+3".to_string()
 }
 
 pub fn default_in_app_fetch_all() -> String {
@@ -566,6 +568,11 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(settings.terminal_hotkey, default_terminal_hotkey());
         assert!(!settings.terminal_hide_on_blur);
+        assert!(!settings.terminal_idle_reclaim);
+        assert_eq!(
+            settings.terminal_idle_timeout_mins,
+            default_terminal_idle_timeout_mins()
+        );
     }
 
     #[test]

@@ -75,14 +75,14 @@ export const ConfirmDialog = memo(function ConfirmDialog({
           <button
             onClick={onCancel}
             disabled={loading}
-            className={`${size === "sm" ? "px-2.5 py-1 text-xs rounded-md" : "px-4 py-2 text-sm rounded-lg"} font-medium text-gray-700 dark:text-gray-300 bg-[var(--surface-2)] border border-[var(--border-color)] hover:bg-gray-200 dark:hover:bg-gray-600 transition-colors duration-150 disabled:opacity-50 active:scale-[0.98]`}
+            className={`${size === "sm" ? "px-2.5 py-1 text-xs rounded-md" : "px-4 py-2 text-sm rounded-lg"} font-medium text-gray-700 dark:text-gray-300 bg-[var(--surface-2)] border border-[var(--border-color)] hover:bg-gray-200 dark:hover:bg-gray-600 transition-colors duration-150 disabled:opacity-50`}
           >
             {t("common.cancel")}
           </button>
           <button
             onClick={handleConfirm}
             disabled={loading}
-            className={`${size === "sm" ? "px-2.5 py-1 text-xs rounded-md" : "px-4 py-2 text-sm rounded-lg"} font-medium text-white transition-colors duration-150 disabled:opacity-50 active:scale-[0.98] ${colorStyles[confirmColor]}`}
+            className={`${size === "sm" ? "px-2.5 py-1 text-xs rounded-md" : "px-4 py-2 text-sm rounded-lg"} font-medium text-white transition-colors duration-150 disabled:opacity-50 ${colorStyles[confirmColor]}`}
           >
             {loading ? t("common.working") : (confirmLabel ?? t("common.confirm"))}
           </button>
