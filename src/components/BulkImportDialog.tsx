@@ -60,17 +60,14 @@ export const BulkImportDialog = memo(function BulkImportDialog({
     setError(null);
   }, [open, activeGroup]);
 
-  const handlePickDirectory = useCallback(async () => {
-    const path = await api.pickDirectory();
-    if (path) setScanPath(path);
-  }, []);
-
+  // P1 §9: the backend owns the folder-selection dialog; the typed path is
+  // only a start-directory hint. A null result means the user cancelled.
   const handleScan = useCallback(async () => {
-    if (!scanPath) return;
     setScanning(true);
     setError(null);
     try {
-      const found = await api.scanDirectoryForRepos(scanPath);
+      const found = await api.scanDirectoryForRepos(scanPath.trim() || null);
+      if (found === null) return;
       setRepos(found);
       setSelected(new Set(found));
       setStep("review");
@@ -143,21 +140,13 @@ export const BulkImportDialog = memo(function BulkImportDialog({
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                 {t("bulkImport.directory")}
               </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={scanPath}
-                  onChange={(e) => setScanPath(e.target.value)}
-                  placeholder={t("bulkImport.directoryPlaceholder")}
-                  className="flex-1 px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-1)] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-                />
-                <button
-                  onClick={handlePickDirectory}
-                  className="px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-2)] hover:bg-gray-200 dark:hover:bg-gray-600 text-sm transition-colors duration-150"
-                >
-                  {t("bulkImport.browse")}
-                </button>
-              </div>
+              <input
+                type="text"
+                value={scanPath}
+                onChange={(e) => setScanPath(e.target.value)}
+                placeholder={t("bulkImport.directoryPlaceholder")}
+                className="w-full px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-1)] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+              />
               <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
                 {t("bulkImport.scanHint")}
               </p>
@@ -182,7 +171,7 @@ export const BulkImportDialog = memo(function BulkImportDialog({
 
             <button
               onClick={handleScan}
-              disabled={!scanPath || scanning}
+              disabled={scanning}
               className="w-full px-4 py-2.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:bg-gray-400 text-white font-medium text-sm transition-colors duration-150"
             >
               {scanning ? t("bulkImport.scanning") : t("bulkImport.scan")}

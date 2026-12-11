@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import * as api from "../lib/tauri";
 import { resyncTerminalViewport } from "../lib/terminalViewport";
-import { diag, diagEnabled, diagExpose, diagReset } from "../lib/terminalDiag";
 import {
   applySessions,
   nextActiveInProject,
@@ -37,6 +38,31 @@ interface TerminalView {
  */
 function writeToPty(id: string, data: string) {
   api.terminalWrite(id, data).catch(() => {});
+}
+
+/**
+ * P0-5: per-window session ownership. The popup terminal window and the main
+ * window's panel render the *same* backend sessions, so a write from the window
+ * that did not open a session is refused by the backend. To keep both windows
+ * usable, the window that gains focus claims the unowned sessions and the
+ * window that loses focus releases the ones it owns. These helpers are best
+ * effort: if the ownership commands are not registered yet (partial builds) the
+ * call is swallowed and the UI simply falls back to "only the opener writes".
+ */
+async function claimSessionsForWindow(): Promise<number> {
+  try {
+    return await invoke<number>("terminal_claim_sessions");
+  } catch {
+    return 0;
+  }
+}
+
+async function releaseSessionsForWindow(): Promise<number> {
+  try {
+    return await invoke<number>("terminal_release_sessions");
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -134,6 +160,14 @@ export function useTerminal() {
   const reportedActiveRef = useRef<string | null>(null);
 
   /**
+   * P0-5: whether this window currently holds ownership of the shared sessions
+   * (i.e. it is the focused, active window). Kept in a ref so the async focus
+   * listener and the session-list listener read the latest value without
+   * re-subscribing.
+   */
+  const owningWindowRef = useRef(false);
+
+  /**
    * Reads the live session list from the backend. Previously fired once,
    * unchecked: a failure was swallowed and left the workspace rendering the
    * "no terminals" slate forever, with no way to recover.
@@ -167,9 +201,6 @@ export function useTerminal() {
         // the "starting" overlay can go away.
         setReadyIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
         view.term.write(bytes);
-        // TEMP-DIAG: diag() dedups on state change, so this is cheap unless the
-        // scroll state actually moved — that is exactly the transition to catch.
-        diag(id, "output", view.term, false, `bytes=${bytes.length}`);
         return;
       }
       // Output can arrive before the xterm container mounts; buffer it briefly.
@@ -215,6 +246,67 @@ export function useTerminal() {
     reportedActiveRef.current = id;
     reportSharedActive(id);
   }, [tabs.activeId]);
+
+  // P0-5: keep the shared sessions drivable from whichever window is focused.
+  // On focus gain claim the unowned sessions; on focus loss release the ones we
+  // own so the other window can take over. A `terminal-sessions` broadcast (for
+  // example, the popup releasing on blur) re-runs the claim while we are still
+  // focused, so even a focus race converges once the release lands. The backend
+  // only broadcasts when an owner actually changed, so this cannot loop.
+  useEffect(() => {
+    let cancelled = false;
+    let unlistenFocus: (() => void) | null = null;
+
+    const applyFocus = (focused: boolean) => {
+      if (cancelled) return;
+      if (focused) {
+        if (owningWindowRef.current) return;
+        owningWindowRef.current = true;
+        void claimSessionsForWindow();
+      } else if (owningWindowRef.current) {
+        owningWindowRef.current = false;
+        void releaseSessionsForWindow();
+      }
+    };
+
+    // Only meaningful inside a real Tauri window. Unit tests (and any non-Tauri
+    // host) have no window runtime, so detect it and skip silently rather than
+    // letting `getCurrentWindow()` throw on a missing internals object.
+    try {
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        const win = getCurrentWindow();
+        void win
+          .isFocused()
+          .then((focused) => applyFocus(focused))
+          .catch(() => {});
+        void win
+          .onFocusChanged(({ payload }) => applyFocus(payload))
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlistenFocus = fn;
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // No window runtime available; ownership transitions stay dormant.
+    }
+
+    // Pick up sessions another window released while we stay focused.
+    const unlistenSessions = listen<TerminalSessionState[]>("terminal-sessions", () => {
+      if (owningWindowRef.current) void claimSessionsForWindow();
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlistenFocus) unlistenFocus();
+      unlistenSessions.then((fn) => fn()).catch(() => {});
+      // Never leave sessions owned by a window that is hiding or unmounting.
+      if (owningWindowRef.current) {
+        owningWindowRef.current = false;
+        void releaseSessionsForWindow();
+      }
+    };
+  }, []);
 
   // Keep the readiness set in step with the session list: drop ids whose
   // session is gone (they can never be rendered again) and treat an already
@@ -392,15 +484,11 @@ export function useTerminal() {
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(container);
-    diagReset(id);
-    diag(id, "attach", term, true);
     term.onData((data) => {
       // Typing counts as proof of life: a command that prints nothing at all
       // (say `sleep 60`) would otherwise leave the "starting" cover up while
       // the user types invisibly underneath it.
       setReadyIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
-      // TEMP-DIAG: record what the user typed and whether it jumped the viewport.
-      diag(id, "onData", term, true, `data=${JSON.stringify(data.slice(0, 24))}`);
       writeToPty(id, data);
     });
     // The shell reports its own title on every prompt (OSC 2, the one xterm
@@ -425,7 +513,6 @@ export function useTerminal() {
       for (const chunk of pending) term.write(chunk);
     }
     fitAddon.fit();
-    diag(id, "attach-fit", term, true);
   }, []);
 
   const detachTerminal = useCallback((id: string) => {
@@ -440,11 +527,8 @@ export function useTerminal() {
   const fitTerminal = useCallback((id: string) => {
     const view = viewsRef.current.get(id);
     if (!view) return;
-    diag(id, "fit:before", view.term, true);
     view.fitAddon.fit();
-    diag(id, "fit:after-fit", view.term, true);
     resyncTerminalViewport(view.term);
-    diag(id, "fit:after-resync", view.term, true);
     if (!document.hasFocus()) return;
     api.terminalResize(id, view.term.cols, view.term.rows).catch(() => {});
   }, []);
@@ -491,18 +575,6 @@ export function useTerminal() {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [fitTerminal]);
-
-  // TEMP-DIAG: sample every view at 4 Hz. `diag` only emits on state change, so
-  // a steady terminal costs one Map lookup per tick; the log only grows when the
-  // scroll state actually moves (the transition we are hunting).
-  useEffect(() => {
-    if (!diagEnabled()) return;
-    diagExpose();
-    const timer = window.setInterval(() => {
-      for (const [id, view] of viewsRef.current) diag(id, "sample", view.term, false);
-    }, 250);
-    return () => window.clearInterval(timer);
-  }, []);
 
   return {
     sessions: tabs.sessions,

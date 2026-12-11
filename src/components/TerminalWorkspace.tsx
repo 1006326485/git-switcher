@@ -206,6 +206,13 @@ interface TerminalWorkspaceProps {
   headerDraggable?: boolean;
   /** Hide the header row entirely (the host window draws the title itself). */
   hideHeader?: boolean;
+  /**
+   * P0-5: rendered by the standalone (global-hotkey) terminal window rather than
+   * the main window's panel. The standalone capability grants only terminal I/O
+   * and read-only queries — no git mutations — so the branch switcher (which
+   * calls `switch_branch`) is not mounted here to avoid issuing denied calls.
+   */
+  standalone?: boolean;
 }
 
 interface TerminalCanvasProps {
@@ -557,6 +564,7 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
   hideHeader,
   focusSignal,
   clearSignal,
+  standalone,
 }: TerminalWorkspaceProps) {
   const {
     sessions,
@@ -1185,6 +1193,9 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
         await api.deleteRunPreset(id);
         loadPresets();
       } catch (e) {
+        // A declined native confirmation is a deliberate user decision, not an
+        // error: nothing was deleted and the preset list stays as it was.
+        if (/cancel/i.test(parseError(e))) return;
         setError(parseError(e));
       }
     },
@@ -1315,7 +1326,9 @@ export const TerminalWorkspace = memo(function TerminalWorkspace({
   // The branch control is the ONE new thing in this UI: mounted in the title
   // band, or (headerless host, which draws its own title) directly above the
   // sidebar list. Every other control keeps the position it has always had.
-  const branchControl = activeGroupCwd ? (
+  // P0-5: suppressed in the standalone popup, whose capability file does not
+  // grant the git-mutating `switch_branch` command.
+  const branchControl = !standalone && activeGroupCwd ? (
     <SwitchBranchControl
       detail={activeGroupDetail}
       variant="header"

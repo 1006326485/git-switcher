@@ -10,7 +10,6 @@ import { TraySettings } from "./TraySettings";
 import * as api from "../lib/tauri";
 import { parseError } from "../lib/types";
 import { APP_VERSION } from "../lib/appVersion";
-import { save, open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 interface SettingsDialogProps {
   open: boolean;
@@ -30,12 +29,10 @@ export const SettingsDialog = memo(function SettingsDialog({ open, onClose, onSu
   const handleExport = useCallback(async () => {
     setExporting(true);
     try {
-      const filePath = await save({
-        filters: [{ name: "JSON", extensions: ["json"] }],
-        defaultPath: "git-switcher-backup.json",
-      });
+      // GATE D2: the backend owns the save dialog and the write, so the renderer
+      // cannot name an arbitrary destination. `null` means the user cancelled.
+      const filePath = await api.exportAllSettings();
       if (filePath) {
-        await api.exportAllSettings(filePath);
         onSuccess(t("settings.data.exportedTo", { path: filePath }));
       }
     } catch (e) {
@@ -48,12 +45,10 @@ export const SettingsDialog = memo(function SettingsDialog({ open, onClose, onSu
   const handleImport = useCallback(async () => {
     setImporting(true);
     try {
-      const filePath = await openFileDialog({
-        filters: [{ name: "JSON", extensions: ["json"] }],
-        multiple: false,
-      });
-      if (filePath) {
-        const result = await api.importAllSettings(filePath as string);
+      // GATE D2: the backend owns the open dialog and the read. `null` means the
+      // user cancelled, which is not an error.
+      const result = await api.importAllSettings();
+      if (result) {
         onSuccess(
           t("settings.data.imported", {
             groups: result.groups_imported,

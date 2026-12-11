@@ -1,7 +1,7 @@
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::{params, Connection};
-use std::path::PathBuf;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
 
 use crate::models::{
     CustomCommand, GitCredential, GitProject, Group, OperationLogEntry, RecentProject,
@@ -9,6 +9,70 @@ use crate::models::{
     TaskWorkspaceEntry, TaskWorkspaceEntryDetail, TaskWorkspaceOutcome, TaskWorkspaceStatus,
 };
 use crate::AppError;
+
+/// GATE A / A3 — tighten the mode of a path that may already exist with looser
+/// permissions (a database created by an older build under `umask 0022` lands
+/// at 0644 inside a 0755 directory).
+#[cfg(unix)]
+pub(crate) fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let current = std::fs::metadata(path)?.permissions().mode() & 0o777;
+    if current == mode {
+        return Ok(());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Restrict a file that can hold secrets or credential metadata to owner-only
+/// read/write. Best effort: a failure is logged, never fatal.
+pub(crate) fn harden_private_file(path: &Path) {
+    if let Err(e) = set_mode(path, 0o600) {
+        log::warn!("Could not restrict permissions on {:?}: {}", path, e);
+    }
+}
+
+/// Restrict a directory that holds the database / settings to owner-only access.
+pub(crate) fn harden_private_dir(path: &Path) {
+    if let Err(e) = set_mode(path, 0o700) {
+        log::warn!(
+            "Could not restrict permissions on directory {:?}: {}",
+            path,
+            e
+        );
+    }
+}
+
+/// `<db>` / `<db>-wal` / `<db>-shm`.
+fn db_sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    if suffix.is_empty() {
+        return db_path.to_path_buf();
+    }
+    let mut name = db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(suffix);
+    db_path.with_file_name(name)
+}
+
+/// Apply 0600 to the SQLite database and its WAL/SHM sidecars.
+///
+/// SQLite recreates `-wal` / `-shm` with the process umask (0644 under the
+/// default 0022), so this runs on every new pooled connection as well as once
+/// after the migrations.
+fn harden_db_files(db_path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = db_sidecar(db_path, suffix);
+        if path.exists() {
+            harden_private_file(&path);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -29,6 +93,9 @@ impl Database {
 
     pub fn new(app_data_dir: &PathBuf) -> Result<Self, AppError> {
         std::fs::create_dir_all(app_data_dir)?;
+        // GATE A / A3: the data directory holds the credential database and
+        // settings.json; it must not be world-readable.
+        harden_private_dir(app_data_dir);
 
         let db_path = app_data_dir.join("git-switcher.db");
         // PRAGMAs are per-connection state, so they must run in `with_init` on every
@@ -36,10 +103,15 @@ impl Database {
         // CASCADE enforced and `busy_timeout` keeps concurrent writes from failing
         // with "database is locked". `journal_mode = WAL` is a persistent database
         // property but stays here to preserve the previous initialization order.
-        let manager = SqliteConnectionManager::file(&db_path).with_init(|conn| {
+        let init_db_path = db_path.clone();
+        let manager = SqliteConnectionManager::file(&db_path).with_init(move |conn| {
             conn.execute_batch(
                 "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
-            )
+            )?;
+            // GATE A / A3: SQLite recreates `-wal`/`-shm` with the process umask,
+            // so re-tighten them every time a pooled connection is opened.
+            harden_db_files(&init_db_path);
+            Ok(())
         });
         let pool = Pool::builder()
             .max_size(5)
@@ -52,6 +124,7 @@ impl Database {
                 .map_err(|e| AppError::Database(format!("Failed to get connection: {}", e)))?;
             Self::run_migrations(&conn)?;
         }
+        harden_db_files(&db_path);
 
         Ok(Self { pool })
     }
@@ -311,6 +384,7 @@ impl Database {
                 remote_url      TEXT NOT NULL,
                 username        TEXT NOT NULL,
                 secret          TEXT NOT NULL,
+                secret_store    TEXT NOT NULL DEFAULT 'plaintext',
                 created_at      TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -321,6 +395,19 @@ impl Database {
         .map_err(|e| {
             AppError::Database(format!("Failed to create git_credentials table: {}", e))
         })?;
+
+        // SEC-1: add the secret_store column to pre-existing databases. ALTER
+        // TABLE ADD COLUMN fails silently (duplicate column) on new databases.
+        let secret_store_migration = conn.execute(
+            "ALTER TABLE git_credentials ADD COLUMN secret_store TEXT NOT NULL DEFAULT 'plaintext'",
+            [],
+        );
+        if let Err(e) = secret_store_migration {
+            let msg = e.to_string();
+            if !msg.contains("duplicate column") {
+                log::warn!("migration warning: {}", msg);
+            }
+        }
 
         Ok(())
     }
@@ -1116,6 +1203,41 @@ impl Database {
         })
     }
 
+    pub fn get_review(&self, id: &str) -> Result<Option<ReviewResult>, AppError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, base_branch, head_branch, summary, findings_json, stats_json, model, created_at
+                     FROM reviews WHERE id = ?1",
+                )
+                .map_err(|e| AppError::Database(format!("Failed to prepare review query: {}", e)))?;
+            let review = stmt
+                .query_row(params![id], |row| {
+                    let findings_json: String = row.get(4)?;
+                    let stats_json: String = row.get(5)?;
+                    let findings = serde_json::from_str(&findings_json).unwrap_or_default();
+                    let stats = serde_json::from_str(&stats_json).unwrap_or(crate::models::DiffStats {
+                        files_changed: 0,
+                        total_additions: 0,
+                        total_deletions: 0,
+                    });
+                    Ok(ReviewResult {
+                        id: row.get(0)?,
+                        base_branch: row.get(1)?,
+                        head_branch: row.get(2)?,
+                        summary: row.get(3)?,
+                        findings,
+                        stats,
+                        model: row.get(6)?,
+                        created_at: row.get(7)?,
+                    })
+                })
+                .optional()
+                .map_err(|e| AppError::Database(format!("Failed to query review: {}", e)))?;
+            Ok(review)
+        })
+    }
+
     pub fn delete_review(&self, id: &str) -> Result<(), AppError> {
         self.with_conn(|conn| {
             let affected = conn
@@ -1320,20 +1442,42 @@ impl Database {
         remote_url: &str,
         username: &str,
         secret: &str,
+        secret_store: &str,
     ) -> Result<(), AppError> {
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO git_credentials (id, project_path, remote_url, username, secret)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO git_credentials (id, project_path, remote_url, username, secret, secret_store)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                     project_path = excluded.project_path,
                     remote_url   = excluded.remote_url,
                     username     = excluded.username,
                     secret       = excluded.secret,
+                    secret_store = excluded.secret_store,
                     updated_at   = datetime('now')",
-                params![id, project_path, remote_url, username, secret],
+                params![id, project_path, remote_url, username, secret, secret_store],
             )
             .map_err(|e| AppError::Database(format!("Failed to save git credential: {}", e)))?;
+            Ok(())
+        })
+    }
+
+    /// SEC-1: after a Keychain migration has been verified, blank the plaintext
+    /// secret and mark where it now lives. Used by startup migration and upserts.
+    pub fn set_git_credential_secret(
+        &self,
+        id: &str,
+        secret: &str,
+        secret_store: &str,
+    ) -> Result<(), AppError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE git_credentials
+                 SET secret = ?2, secret_store = ?3, updated_at = datetime('now')
+                 WHERE id = ?1",
+                params![id, secret, secret_store],
+            )
+            .map_err(|e| AppError::Database(format!("Failed to update git credential: {}", e)))?;
             Ok(())
         })
     }
@@ -1342,7 +1486,7 @@ impl Database {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, project_path, remote_url, username, secret, created_at, updated_at
+                    "SELECT id, project_path, remote_url, username, secret, secret_store, created_at, updated_at
                      FROM git_credentials ORDER BY project_path, remote_url",
                 )
                 .map_err(|e| {
@@ -1356,8 +1500,9 @@ impl Database {
                         remote_url: row.get(2)?,
                         username: row.get(3)?,
                         secret: row.get(4)?,
-                        created_at: row.get(5)?,
-                        updated_at: row.get(6)?,
+                        secret_store: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
                     })
                 })
                 .map_err(|e| {
@@ -1447,5 +1592,82 @@ mod tests {
                 "foreign key violation must be rejected on every pooled connection"
             );
         }
+    }
+
+    /// GATE A / A3: the credential database must not be readable by other
+    /// accounts on the machine.
+    #[cfg(unix)]
+    #[test]
+    fn the_database_and_its_sidecars_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let data_dir = dir.path().join("git-switcher");
+        let db = Database::new(&data_dir).expect("create database");
+        let db_path = data_dir.join("git-switcher.db");
+
+        assert_eq!(mode(&data_dir), 0o700, "data directory must be 0700");
+        assert_eq!(mode(&db_path), 0o600, "database must be 0600");
+
+        // Force the WAL/SHM sidecars into existence, then loosen them the way
+        // SQLite would under umask 0022 and check a new pooled connection
+        // re-tightens them.
+        db.upsert_git_credential(
+            "c1",
+            "",
+            "https://example.com/r.git",
+            "alice",
+            "tok",
+            "plaintext",
+        )
+        .expect("insert credential");
+        let wal = data_dir.join("git-switcher.db-wal");
+        let shm = data_dir.join("git-switcher.db-shm");
+        for sidecar in [&wal, &shm] {
+            if sidecar.exists() {
+                std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o644))
+                    .expect("loosen sidecar");
+            }
+        }
+        drop(db);
+        let _db = Database::new(&data_dir).expect("reopen database");
+        assert_eq!(mode(&db_path), 0o600);
+        for sidecar in [&wal, &shm] {
+            if sidecar.exists() {
+                assert_eq!(
+                    mode(sidecar),
+                    0o600,
+                    "sidecar {:?} must be re-tightened to 0600",
+                    sidecar
+                );
+            }
+        }
+    }
+
+    /// A database created by an older build under `umask 0022` lands at 0644 in
+    /// a 0755 directory; opening it must tighten both.
+    #[cfg(unix)]
+    #[test]
+    fn pre_existing_loose_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let data_dir = dir.path().join("git-switcher");
+        {
+            let _db = Database::new(&data_dir).expect("create database");
+        }
+        let db_path = data_dir.join("git-switcher.db");
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen dir");
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen db");
+
+        let _db = Database::new(&data_dir).expect("reopen database");
+        assert_eq!(mode(&data_dir), 0o700);
+        assert_eq!(mode(&db_path), 0o600);
     }
 }

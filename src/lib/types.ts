@@ -73,7 +73,18 @@ export type SortOption = "custom" | "name-asc" | "name-desc" | "modified" | "cha
 
 export interface LlmConfig {
   enabled: boolean;
+  /**
+   * Write-only. GATE A / A2: the backend redacts this field from every
+   * settings response — it never crosses the IPC boundary. Read `has_api_key`
+   * to find out whether a key is stored, and send the key through
+   * `setLlmApiKey` only.
+   */
   api_key: string;
+  /**
+   * Whether an API key is stored (in the OS Keychain or, for a not-yet-migrated
+   * legacy settings file, on disk). The key itself is never sent to the UI.
+   */
+  has_api_key?: boolean;
   endpoint: string;
   model: string;
   /**
@@ -85,6 +96,8 @@ export interface LlmConfig {
   temperature: number;
   max_tokens: number;
   key_in_keychain: boolean;
+  /** SEC-4: opt-in to local/private-network LLM endpoints (e.g. Ollama). */
+  allow_local_network?: boolean;
 }
 
 export interface TraySettings {
@@ -320,8 +333,13 @@ export interface GitCredential {
   /** Remote URL, e.g. "https://github.com/acme/web.git". */
   remote_url: string;
   username: string;
-  /** Token or password. Stored in the local database this phase; migrate to the OS keychain later. */
-  secret: string;
+  /** Whether a secret is stored (in the OS Keychain). The secret itself is never sent to the UI. */
+  has_secret: boolean;
+  /**
+   * GATE A / A3: where the secret actually lives — "keychain", "plaintext"
+   * (a legacy row that has not been migrated yet) or "none".
+   */
+  secret_store: "keychain" | "plaintext" | "none";
   created_at: string;
   updated_at: string;
 }

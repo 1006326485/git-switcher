@@ -192,6 +192,8 @@ export const AiReviewDialog = memo(function AiReviewDialog({
           onSuccess(t("aiReview.deleted"));
         }
       } catch (e) {
+        // A declined native confirmation is a deliberate no-op, not an error.
+        if (/cancel/i.test(errorMessage(e))) return;
         if (mountedRef.current) {
           onError(errorMessage(e) || t("aiReview.deleteError"));
         }

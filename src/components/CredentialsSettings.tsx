@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, memo } from "react";
 import { useTranslation } from "react-i18next";
-import type { GitCredential } from "../lib/types";
+import { parseError, type GitCredential } from "../lib/types";
 import { getGitCredentials, upsertGitCredential, deleteGitCredential } from "../lib/tauri";
 import { LoadingState } from "./ui/loading";
 
@@ -60,15 +60,14 @@ export const CredentialsSettings = memo(function CredentialsSettings({
     if (!remote_url || !username) return;
     setSaving(true);
     try {
-      const existing = editingId ? creds.find((c) => c.id === editingId) : undefined;
       await upsertGitCredential({
         id: editingId ?? crypto.randomUUID(),
         project_path: form.project_path.trim(),
         remote_url,
         username,
-        // Blank secret on edit means "keep current"; backend upserts the field,
-        // so fall back to the stored secret to avoid wiping it.
-        secret: form.secret || existing?.secret || "",
+        // Blank secret on edit means "keep the currently stored secret"; the
+        // backend treats an empty secret as "unchanged".
+        secret: form.secret,
       });
       cancelEdit();
       await load();
@@ -77,7 +76,7 @@ export const CredentialsSettings = memo(function CredentialsSettings({
     } finally {
       setSaving(false);
     }
-  }, [form, editingId, creds, cancelEdit, load, onError]);
+  }, [form, editingId, cancelEdit, load, onError]);
 
   const handleDelete = useCallback(
     async (id: string) => {
@@ -85,6 +84,9 @@ export const CredentialsSettings = memo(function CredentialsSettings({
         await deleteGitCredential(id);
         setCreds((prev) => prev.filter((c) => c.id !== id));
       } catch (e) {
+        // A declined native confirmation is a deliberate user decision, not an
+        // error: the backend deletes nothing and the row stays in the list.
+        if (/cancel/i.test(parseError(e))) return;
         onError?.(t("settings.credentials.failDelete", { error: String(e) }));
       }
     },
@@ -204,6 +206,24 @@ export const CredentialsSettings = memo(function CredentialsSettings({
                 title={t("settings.credentials.maskedHint")}
               >
                 {MASK}
+              </span>
+              {/* GATE A / A3: say out loud where the secret actually lives, so a
+                  not-yet-migrated plaintext row can never be mistaken for a
+                  Keychain-backed one. */}
+              <span
+                className={`text-[11px] shrink-0 ${
+                  c.secret_store === "keychain"
+                    ? "text-gray-400 dark:text-gray-500"
+                    : "text-amber-600 dark:text-amber-400"
+                }`}
+              >
+                {c.secret_store === "keychain"
+                  ? t("settings.credentials.storeKeychain", { defaultValue: "in Keychain" })
+                  : c.secret_store === "plaintext"
+                    ? t("settings.credentials.storePlaintext", {
+                        defaultValue: "stored on disk (not yet migrated)",
+                      })
+                    : t("settings.credentials.storeNone", { defaultValue: "no secret" })}
               </span>
               <button
                 onClick={() => startEdit(c)}

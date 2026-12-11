@@ -246,7 +246,7 @@ export const RemoteManager = memo(function RemoteManager({ path, onSuccess, onEr
         <ConfirmDialog
           open
           title={t("remote.removeTitle")}
-          message={<span dangerouslySetInnerHTML={{ __html: t("remote.removeMessage", { name: confirmDelete.name, url: confirmDelete.url }) }} />}
+          message={<span>{t("remote.removeMessage", { name: confirmDelete.name, url: confirmDelete.url })}</span>}
           confirmLabel={t("common.remove")}
           onConfirm={handleRemove}
           onCancel={() => setConfirmDelete(null)}

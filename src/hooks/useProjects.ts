@@ -115,10 +115,13 @@ export function useProjects(toast?: ToastApi, activeGroup?: string | null) {
   );
 
   const importWorkspace = useCallback(
-    async (filePath: string) => {
+    async (filePath: string | null): Promise<ProjectDetail[] | null> => {
       try {
         const groupId = await resolveGroupId();
         const newProjects = await api.importWorkspace(filePath, groupId);
+        // A null result is the backend's native dialog being cancelled — a
+        // deliberate no-op, not an empty import.
+        if (newProjects === null) return null;
         markDataChanged();
         setProjects((prev) => [
           ...prev.filter((p) => !newProjects.some((n) => n.project.path === p.project.path)),
@@ -142,10 +145,11 @@ export function useProjects(toast?: ToastApi, activeGroup?: string | null) {
   );
 
   const initProject = useCallback(
-    async (path: string, name: string) => {
+    async (path: string | null, name: string): Promise<ProjectDetail | null> => {
       try {
         const groupId = await resolveGroupId();
         const detail = await api.initGitProject(path, name, groupId);
+        if (detail === null) return null; // native dialog cancelled
         markDataChanged();
         setProjects((prev) => [...prev, detail]);
         setProjectsVersion((v) => v + 1);

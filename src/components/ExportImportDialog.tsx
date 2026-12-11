@@ -3,8 +3,6 @@ import { useTranslation } from "react-i18next";
 import * as api from "../lib/tauri";
 import { parseError } from "../lib/types";
 import { Modal, Tabs } from "./ui/primitives";
-import { save, open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { writeTextFile, readTextFile } from "@tauri-apps/plugin-fs";
 
 interface ExportImportDialogProps {
   open: boolean;
@@ -48,13 +46,10 @@ export const ExportImportDialog = memo(function ExportImportDialog({
   const handleExportToFile = useCallback(async () => {
     setLoading(true);
     try {
-      const json = await api.exportProjects();
-      const filePath = await save({
-        filters: [{ name: "JSON", extensions: ["json"] }],
-        defaultPath: "git-switcher-projects.json",
-      });
+      // GATE D2: the backend owns the save dialog and the write. The renderer can
+      // no longer name a destination, so it cannot write outside the user's choice.
+      const filePath = await api.exportProjectsFile();
       if (filePath) {
-        await writeTextFile(filePath, json);
         onSuccess(t("exportImport.exportedTo", { path: filePath }));
       }
     } catch (e) {
@@ -97,12 +92,10 @@ export const ExportImportDialog = memo(function ExportImportDialog({
   const handleImportFromFile = useCallback(async () => {
     setLoading(true);
     try {
-      const filePath = await openFileDialog({
-        filters: [{ name: "JSON", extensions: ["json"] }],
-        multiple: false,
-      });
-      if (filePath) {
-        const json = await readTextFile(filePath as string);
+      // GATE D2: the backend owns the open dialog and the read; the renderer never
+      // supplies a path, so this cannot be used to read arbitrary files.
+      const json = await api.importProjectsFile();
+      if (json !== null) {
         setImportJson(json);
         onSuccess(t("exportImport.fileLoaded"));
       }

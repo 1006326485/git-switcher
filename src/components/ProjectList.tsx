@@ -10,6 +10,7 @@ import { DescriptionEditor } from "./ProjectRowShell";
 import { useProjectActions } from "../context/ProjectContext";
 import { useVirtualList } from "../hooks/useVirtualList";
 import { useSortableRow } from "../hooks/useSortableRow";
+import { openInFinder } from "../lib/tauri";
 
 interface ProjectListProps {
   projects: ProjectDetail[];
@@ -94,11 +95,18 @@ const ProjectListRow = memo(function ProjectListRow({ detail, sortable, projectI
                   className="text-xs text-gray-500 dark:text-gray-400 hover:text-[var(--accent)] dark:hover:text-blue-400 truncate transition-colors duration-150 flex items-center gap-1 group/path"
                   title={`Open in file manager: ${project.path}`}
                   onClick={async () => {
+                    // GATE D2: the shell plugin's `open` is regex-gated to
+                    // mailto:/tel:/http(s) URLs, so a filesystem path could
+                    // never pass and this button silently degraded to a
+                    // clipboard copy. Reveal the folder through the backend
+                    // instead, and make the copy fallback explicit.
                     try {
-                      const { open } = await import("@tauri-apps/plugin-shell");
-                      await open(project.path);
+                      await openInFinder(project.path);
                     } catch {
-                      await navigator.clipboard.writeText(project.path);
+                      await navigator.clipboard
+                        .writeText(project.path)
+                        .catch(() => {});
+                      onInfo(t("cmd.copiedPath"));
                     }
                   }}
                 >

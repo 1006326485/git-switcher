@@ -5,7 +5,7 @@ import * as api from "../lib/tauri";
 import { parseError, type GitFileEntry, type FileDiffStats } from "../lib/types";
 import { parseDiff, parseDiffSideBySide, computeDiffStats, type DiffLine, type DiffHunkPair, type DiffSummary } from "./diffUtils";
 import { useTranslation } from "react-i18next";
-import { getLanguage, getLanguageLabel, highlightLine } from "../lib/syntaxHighlight";
+import { getLanguage, getLanguageLabel, highlightLine, escapeHtml } from "../lib/syntaxHighlight";
 import { getOrComputeHighlight } from "../lib/highlightCache";
 import { isShortcutCapturing } from "../lib/shortcutCapture";
 import { isDirtyChord } from "../lib/heldKeys";
@@ -235,7 +235,7 @@ const SplitRow = memo(function SplitRow({ row, side, language, searchQuery, curr
   const marker = isOld ? "-" : "+";
   const stripped = sideLine.content.startsWith(marker) ? sideLine.content.slice(1) : sideLine.content;
   const prefix = sideLine.content.startsWith(marker) ? `${marker} ` : "  ";
-  const html = row.type === "header" ? stripped : rowHtml(stripped, prefix, language, searchQuery, currentOccurrence);
+  const html = row.type === "header" ? escapeHtml(stripped) : rowHtml(stripped, prefix, language, searchQuery, currentOccurrence);
   const cells = (
     <>
       <div className="text-right pr-1 pl-1 select-none text-gray-400 dark:text-gray-500">{sideLine.line ?? ""}</div>

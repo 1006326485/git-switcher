@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, memo } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../lib/tauri";
-import type { CustomCommand, ProjectDetail } from "../lib/types";
+import { parseError, type CustomCommand, type ProjectDetail } from "../lib/types";
 import { LoadingState } from "./ui/loading";
 
 interface CustomCommandsManagerProps {
@@ -69,7 +69,10 @@ export const CustomCommandsManager = memo(function CustomCommandsManager({
     try {
       await api.deleteCustomCommand(id);
       setCommands((prev) => prev.filter((c) => c.id !== id));
-    } catch {
+    } catch (e) {
+      // A declined native confirmation is a deliberate user decision, not an
+      // error: the backend deletes nothing and the row stays in the list.
+      if (/cancel/i.test(parseError(e))) return;
       onError?.(t("customCmd.deleteError"));
     }
   }, [onError, t]);

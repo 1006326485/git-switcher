@@ -43,6 +43,23 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     #[serde(default)]
     pub key_in_keychain: bool,
+    /// P0-3: the OS-Keychain account id that currently holds this install's API
+    /// key. A `None` while `key_in_keychain` is true is the legacy layout: the
+    /// key then lives in the fixed, historically shared account id
+    /// (`KEYCHAIN_USER` in `commands::settings`) and is migrated to a versioned
+    /// account the next time a key operation runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_account: Option<String>,
+    /// P0-3: versioned Keychain items that rotation could not delete (e.g. the
+    /// old item was already gone but the OS refused the delete). Best-effort
+    /// cleanup retries these on the next key operation. Never contains the
+    /// account currently referenced by `keychain_account`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_keychain_items: Vec<String>,
+    /// SEC-4 opt-in: allow connecting to local/private-network LLM endpoints
+    /// (e.g. Ollama on 127.0.0.1). Off by default to block SSRF.
+    #[serde(default)]
+    pub allow_local_network: bool,
 }
 
 impl Default for LlmConfig {
@@ -56,6 +73,9 @@ impl Default for LlmConfig {
             temperature: default_temperature(),
             max_tokens: default_max_tokens(),
             key_in_keychain: false,
+            keychain_account: None,
+            orphaned_keychain_items: Vec::new(),
+            allow_local_network: false,
         }
     }
 }
@@ -548,11 +568,126 @@ pub struct GitCredential {
     /// Remote URL, e.g. "https://github.com/acme/web.git".
     pub remote_url: String,
     pub username: String,
-    /// Token or password. Stored in the local database this phase; migrate to
-    /// the OS keychain later (see .ai/reports/git-credentials.md).
+    /// Token or password. When `secret_store == "keychain"` this is empty and the
+    /// real secret lives in the OS Keychain under the credential `id`. A non-empty
+    /// value only survives in degraded mode where the Keychain was unavailable.
+    ///
+    /// GATE A / A3: `#[serde(skip)]` makes it structurally impossible for this
+    /// field to reach an IPC response, an export, or a log line through
+    /// `Serialize`, and equally impossible for an inbound JSON payload to inject
+    /// a plaintext secret. The struct is only ever built from database rows in
+    /// `db::schema::get_git_credentials`, never deserialized from IPC.
+    #[serde(skip)]
     pub secret: String,
+    /// Where the secret actually lives: `"keychain"` (preferred) or `"plaintext"`
+    /// (legacy / degraded fallback when the OS Keychain could not be reached).
+    #[serde(default = "default_secret_store")]
+    pub secret_store: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_secret_store() -> String {
+    "plaintext".to_string()
+}
+
+/// IPC-safe view of a stored credential. Deliberately omits the secret: the
+/// renderer only learns whether one is stored (`has_secret`) and *where* it is
+/// stored (`secret_store`), so the UI can tell the user honestly whether the
+/// secret is protected by the OS Keychain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCredentialView {
+    pub id: String,
+    pub project_path: String,
+    pub remote_url: String,
+    pub username: String,
+    pub has_secret: bool,
+    /// `"keychain"` (protected by the OS Keychain), `"plaintext"` (legacy /
+    /// degraded row that still holds the secret in the database) or `"none"`.
+    pub secret_store: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<GitCredential> for GitCredentialView {
+    fn from(c: GitCredential) -> Self {
+        let in_keychain = c.secret_store == "keychain";
+        let has_secret = in_keychain || !c.secret.is_empty();
+        Self {
+            has_secret,
+            secret_store: if !has_secret {
+                "none".to_string()
+            } else if in_keychain {
+                "keychain".to_string()
+            } else {
+                "plaintext".to_string()
+            },
+            id: c.id,
+            project_path: c.project_path,
+            remote_url: c.remote_url,
+            username: c.username,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        }
+    }
+}
+
+/// GATE A / A2 — the only shape in which settings may cross the IPC boundary.
+///
+/// `AppSettings` carries `llm.api_key`, which must never be echoed back to the
+/// renderer: `get_settings`, `update_settings` and `update_settings_partial`
+/// all return this wrapper, which serializes the full settings object with the
+/// `api_key` member removed and a non-secret `has_api_key` flag added. The raw
+/// key can only be written through `set_llm_api_key`.
+#[derive(Debug, Clone)]
+pub struct RedactedSettings {
+    inner: AppSettings,
+    /// P0-3 / R-13: the *actual* key presence, resolved by the backend with a
+    /// real Keychain read. When present this overrides the legacy heuristic in
+    /// `has_api_key`, so a stale `key_in_keychain` flag cannot make the UI claim
+    /// a key exists after the item has gone missing.
+    resolved_has_api_key: Option<bool>,
+}
+
+impl From<AppSettings> for RedactedSettings {
+    fn from(inner: AppSettings) -> Self {
+        Self {
+            inner,
+            resolved_has_api_key: None,
+        }
+    }
+}
+
+impl RedactedSettings {
+    /// Attach a backend-resolved key-presence answer (see `SettingsStore::redacted`).
+    pub fn with_resolved_has_api_key(mut self, has_api_key: bool) -> Self {
+        self.resolved_has_api_key = Some(has_api_key);
+        self
+    }
+
+    /// Whether a usable LLM API key is currently stored (in the Keychain when
+    /// `key_in_keychain` is set, otherwise as legacy plaintext). When the
+    /// backend resolved the answer with a real read, that value wins.
+    pub fn has_api_key(&self) -> bool {
+        self.resolved_has_api_key
+            .unwrap_or(self.inner.llm.key_in_keychain || !self.inner.llm.api_key.is_empty())
+    }
+}
+
+impl Serialize for RedactedSettings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let mut value =
+            serde_json::to_value(&self.inner).map_err(|e| S::Error::custom(e.to_string()))?;
+        if let Some(llm) = value.get_mut("llm").and_then(|v| v.as_object_mut()) {
+            llm.remove("api_key");
+            llm.insert(
+                "has_api_key".to_string(),
+                serde_json::Value::Bool(self.has_api_key()),
+            );
+        }
+        value.serialize(serializer)
+    }
 }
 
 fn default_refresh_interval() -> u32 {
@@ -850,5 +985,113 @@ mod tests {
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.terminal_hotkey, "Alt+Space");
         assert!(back.terminal_hide_on_blur);
+    }
+
+    /// GATE A / A3: a credential's secret must be structurally unserializable.
+    #[test]
+    fn git_credential_serialization_never_contains_the_secret() {
+        let cred = GitCredential {
+            id: "c1".into(),
+            project_path: String::new(),
+            remote_url: "https://example.com/r.git".into(),
+            username: "alice".into(),
+            secret: "super-secret-token".into(),
+            secret_store: "plaintext".into(),
+            created_at: "2026-01-01".into(),
+            updated_at: "2026-01-01".into(),
+        };
+        let json = serde_json::to_string(&cred).unwrap();
+        assert!(
+            !json.contains("secret-token"),
+            "serialized credential leaked the secret: {json}"
+        );
+        assert!(
+            !json.contains("\"secret\""),
+            "serialized credential still has a `secret` member: {json}"
+        );
+        assert!(json.contains("\"secret_store\""));
+    }
+
+    /// Inbound JSON must not be able to inject a plaintext secret either.
+    #[test]
+    fn git_credential_deserialization_drops_an_injected_secret() {
+        let cred: GitCredential = serde_json::from_str(
+            r#"{"id":"c1","project_path":"","remote_url":"u","username":"alice",
+                "secret":"injected","secret_store":"plaintext",
+                "created_at":"t","updated_at":"t"}"#,
+        )
+        .unwrap();
+        assert_eq!(cred.secret, "");
+    }
+
+    /// GATE A / A3: the view reports where the secret actually lives.
+    #[test]
+    fn credential_view_reports_the_storage_status() {
+        let base = GitCredential {
+            id: "c1".into(),
+            project_path: String::new(),
+            remote_url: "https://example.com/r.git".into(),
+            username: "alice".into(),
+            secret: String::new(),
+            secret_store: "keychain".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+        };
+        let view = GitCredentialView::from(base.clone());
+        assert!(view.has_secret);
+        assert_eq!(view.secret_store, "keychain");
+
+        let mut plaintext = base.clone();
+        plaintext.secret_store = "plaintext".into();
+        plaintext.secret = "token".into();
+        let view = GitCredentialView::from(plaintext);
+        assert!(view.has_secret);
+        assert_eq!(view.secret_store, "plaintext");
+
+        let mut empty = base;
+        empty.secret_store = "plaintext".into();
+        let view = GitCredentialView::from(empty);
+        assert!(!view.has_secret);
+        assert_eq!(view.secret_store, "none");
+    }
+
+    /// GATE A / A2: no settings IPC DTO may serialize `api_key`.
+    #[test]
+    fn redacted_settings_never_serialize_the_api_key() {
+        let mut settings = AppSettings::default();
+        settings.llm.api_key = "sk-live-do-not-leak".into();
+        settings.llm.key_in_keychain = false;
+
+        let json = serde_json::to_string(&RedactedSettings::from(settings.clone())).unwrap();
+        assert!(
+            !json.contains("sk-live-do-not-leak"),
+            "redacted settings leaked the API key: {json}"
+        );
+        // Member-level check: the substring "api_key" also appears inside
+        // "has_api_key", so a plain `contains` would be useless here.
+        let value: serde_json::Value =
+            serde_json::to_value(RedactedSettings::from(settings.clone())).unwrap();
+        assert!(
+            value["llm"].get("api_key").is_none(),
+            "redacted settings still serialize an `llm.api_key` member: {json}"
+        );
+        assert!(
+            value.get("api_key").is_none(),
+            "redacted settings still serialize a top-level `api_key` member: {json}"
+        );
+        assert!(json.contains("\"has_api_key\":true"));
+        // Non-secret fields survive.
+        assert!(json.contains("\"review_prompt\""));
+
+        // A keychain-managed key is still reported as present.
+        let mut keychain = settings;
+        keychain.llm.api_key = String::new();
+        keychain.llm.key_in_keychain = true;
+        let json = serde_json::to_string(&RedactedSettings::from(keychain)).unwrap();
+        assert!(json.contains("\"has_api_key\":true"));
+
+        // Nothing stored at all.
+        let json = serde_json::to_string(&RedactedSettings::from(AppSettings::default())).unwrap();
+        assert!(json.contains("\"has_api_key\":false"));
     }
 }

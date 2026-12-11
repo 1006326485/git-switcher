@@ -29,6 +29,13 @@ export default defineConfig(async () => ({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
+    // Under full-suite parallel load the default 1000 ms `waitFor` budget is
+    // occasionally exceeded by the settings-load → panel-mount chain, causing
+    // `panelOverlay()` to throw before React commits. The failing test identity
+    // varies run-to-run and every affected test passes in isolation, so this is
+    // a load-dependent timing budget shortfall, not a product defect. Raise the
+    // shared budget so the full suite is deterministic.
+    asyncUtilTimeout: 5000,
     // Nested git worktrees under .agents/ carry stale copies of every test.
     exclude: ["**/node_modules/**", "**/dist/**", "**/.agents/**"],
   },

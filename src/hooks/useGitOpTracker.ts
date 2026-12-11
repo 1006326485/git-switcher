@@ -41,11 +41,34 @@ export function useGitOpTracker() {
 
   const cancelOp = useCallback(async (id: number) => {
     try {
-      await api.cancelGitOp(id);
+      // `CancelOutcome` in tauri.ts predates `not_owner`; widen locally until the
+      // generated bindings are refreshed.
+      const outcome: string = await api.cancelGitOp(id);
+      switch (outcome) {
+        case "signalled":
+        case "already_signalled":
+          // The worker was told to stop but has not stopped yet — the repository
+          // is still fenced. Keep the op on screen; its own terminal event
+          // (git-op-done / git-op-error) removes it once the worker really stops.
+          return;
+        case "not_cancellable":
+          console.warn(`Operation ${id} is not cancellable; it will finish on its own.`);
+          return;
+        case "not_owner":
+          console.warn(`Operation ${id} belongs to another window; cancel refused.`);
+          return;
+        case "already_terminal":
+        case "not_found":
+          // Nothing is running any more; drop a stale row.
+          break;
+        default:
+          console.warn(`Operation ${id} returned an unknown cancel outcome: ${outcome}`);
+          return;
+      }
+      setActiveOps((prev) => prev.filter((o) => o.id !== id));
     } catch (e) {
       console.error("Failed to cancel operation:", e);
     }
-    setActiveOps((prev) => prev.filter((o) => o.id !== id));
   }, []);
 
   const isOpActive = useCallback(

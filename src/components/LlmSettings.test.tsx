@@ -9,17 +9,20 @@ vi.mock("../lib/tauri", () => ({
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
   listLlmModels: vi.fn(),
+  setLlmApiKey: vi.fn(),
 }));
 
 const baseLlm: LlmConfig = {
   enabled: true,
-  api_key: "sk-test",
+  // GATE A / A2: the settings DTO is redacted — the backend never returns a key.
+  api_key: "",
+  has_api_key: true,
   endpoint: "https://api.openai.com/v1/chat/completions",
   model: "gpt-4o-mini",
   review_prompt: "",
   temperature: 0.3,
   max_tokens: 4096,
-  key_in_keychain: false,
+  key_in_keychain: true,
 };
 
 function settingsWith(llm: Partial<LlmConfig> = {}): AppSettings {
@@ -156,7 +159,7 @@ describe("LlmSettings model selector", () => {
     fireEvent.click(screen.getByRole("button", { name: "Fetch models" }));
 
     await waitFor(() =>
-      expect(api.listLlmModels).toHaveBeenCalledWith(baseLlm.endpoint, "sk-test")
+      expect(api.listLlmModels).toHaveBeenCalledWith(baseLlm.endpoint, "")
     );
     expect(await screen.findByText("3 models available")).toBeInTheDocument();
 
@@ -176,7 +179,7 @@ describe("LlmSettings model selector", () => {
     fireEvent.click(screen.getByRole("button", { name: "Fetch models" }));
 
     await waitFor(() =>
-      expect(api.listLlmModels).toHaveBeenCalledWith("http://localhost:11434/v1", "sk-test")
+      expect(api.listLlmModels).toHaveBeenCalledWith("http://localhost:11434/v1", "")
     );
   });
 
@@ -223,5 +226,121 @@ describe("LlmSettings model selector", () => {
         "https://api.openai.com/v1/models"
       )
     );
+  });
+});
+
+// The key input is type="password", which has no ARIA role — look it up by label.
+const keyField = () => screen.getByLabelText("API Key") as HTMLInputElement;
+
+describe("LlmSettings API key handling (GATE A / A2)", () => {
+  it("never populates the key field from getSettings", async () => {
+    // Even a backend that still leaked the key must not seed React state with
+    // it: the form only ever holds what the user typed in this session.
+    vi.mocked(api.getSettings).mockResolvedValue(settingsWith({ api_key: "sk-leaked" }));
+    render(<LlmSettings onError={() => {}} />);
+
+    await waitFor(() => expect(modelField().value).toBe("gpt-4o-mini"));
+    expect(keyField().value).toBe("");
+  });
+
+  it("routes a typed key through the Keychain command and never through updateSettings", async () => {
+    vi.mocked(api.getSettings).mockResolvedValue(settingsWith({ has_api_key: false, key_in_keychain: false }));
+    vi.mocked(api.setLlmApiKey).mockResolvedValue(undefined);
+    vi.mocked(api.updateSettings).mockImplementation(async (next) => next);
+    render(<LlmSettings onError={() => {}} />);
+
+    await waitFor(() => expect(modelField().value).toBe("gpt-4o-mini"));
+    fireEvent.change(keyField(), { target: { value: "sk-typed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save LLM Settings" }));
+
+    await waitFor(() => expect(api.setLlmApiKey).toHaveBeenCalledWith("sk-typed"));
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalled());
+    const saved = vi.mocked(api.updateSettings).mock.calls[0][0];
+    expect(saved.llm.api_key).toBe("");
+    expect(saved.llm.key_in_keychain).toBe(true);
+    // The key is cleared from the form once it is safely stored.
+    expect(keyField().value).toBe("");
+  });
+
+  it("fails visibly and persists nothing when the Keychain write fails", async () => {
+    const onError = vi.fn();
+    vi.mocked(api.getSettings).mockResolvedValue(settingsWith({ has_api_key: false, key_in_keychain: false }));
+    vi.mocked(api.setLlmApiKey).mockRejectedValue("The OS Keychain is unavailable");
+    vi.mocked(api.updateSettings).mockImplementation(async (next) => next);
+    render(<LlmSettings onError={onError} />);
+
+    await waitFor(() => expect(modelField().value).toBe("gpt-4o-mini"));
+    fireEvent.change(keyField(), { target: { value: "sk-typed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save LLM Settings" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not store the API key in the OS Keychain");
+    expect(onError).toHaveBeenCalled();
+    // No silent downgrade to plaintext: settings are not written at all.
+    expect(api.updateSettings).not.toHaveBeenCalled();
+    // The typed key is kept in the form so the user can retry.
+    expect(keyField().value).toBe("sk-typed");
+  });
+
+  it("treats a declined replacement confirmation as a deliberate no-op", async () => {
+    // P0-3 / §10: the backend asks before replacing an already-stored key.
+    // Declining is not an error and must not mutate settings.
+    const onError = vi.fn();
+    vi.mocked(api.getSettings).mockResolvedValue(
+      settingsWith({ has_api_key: true, key_in_keychain: true })
+    );
+    vi.mocked(api.setLlmApiKey).mockRejectedValue("operation cancelled");
+    vi.mocked(api.updateSettings).mockImplementation(async (next) => next);
+    render(<LlmSettings onError={onError} />);
+
+    await waitFor(() => expect(modelField().value).toBe("gpt-4o-mini"));
+    fireEvent.change(keyField(), { target: { value: "sk-new" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save LLM Settings" }));
+
+    await waitFor(() => expect(api.setLlmApiKey).toHaveBeenCalledWith("sk-new"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
+    expect(api.updateSettings).not.toHaveBeenCalled();
+    expect(keyField().value).toBe("sk-new");
+  });
+
+  it("does not claim success until the Keychain command actually resolves", async () => {
+    // P0-3 item 9: the UI must only report the key as stored after
+    // `setLlmApiKey` resolves Ok. A rejected command must not flip the status
+    // to "stored" (no optimistic success).
+    vi.mocked(api.getSettings).mockResolvedValue(
+      settingsWith({ has_api_key: false, key_in_keychain: false })
+    );
+    vi.mocked(api.setLlmApiKey).mockRejectedValue("Keychain write failed");
+    vi.mocked(api.updateSettings).mockImplementation(async (next) => next);
+    render(<LlmSettings onError={() => {}} />);
+
+    await waitFor(() => expect(modelField().value).toBe("gpt-4o-mini"));
+    expect(await screen.findByText("No key stored yet.")).toBeInTheDocument();
+
+    fireEvent.change(keyField(), { target: { value: "sk-typed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save LLM Settings" }));
+
+    // Wait for the failure to surface...
+    await screen.findByRole("alert");
+    // ...and confirm nothing was reported as persisted.
+    expect(api.updateSettings).not.toHaveBeenCalled();
+    expect(screen.queryByText(/A key is stored in the OS Keychain/)).not.toBeInTheDocument();
+    expect(screen.getByText("No key stored yet.")).toBeInTheDocument();
+  });
+
+  it("reports whether a key is stored instead of showing key material", async () => {
+    vi.mocked(api.getSettings).mockResolvedValue(settingsWith({ has_api_key: true, key_in_keychain: true }));
+    render(<LlmSettings onError={() => {}} />);
+
+    expect(await screen.findByText(/A key is stored in the OS Keychain/)).toBeInTheDocument();
+    expect(screen.queryByText("sk-test")).not.toBeInTheDocument();
+  });
+
+  it("reports that no key is stored when the backend says so", async () => {
+    vi.mocked(api.getSettings).mockResolvedValue(settingsWith({ has_api_key: false, key_in_keychain: false }));
+    render(<LlmSettings onError={() => {}} />);
+
+    expect(await screen.findByText("No key stored yet.")).toBeInTheDocument();
   });
 });

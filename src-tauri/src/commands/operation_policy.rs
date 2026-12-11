@@ -38,7 +38,7 @@ pub struct OperationPreview {
 /// Each arm only names its risk and the catalogue stem; the three strings
 /// come from `backend.policy.<stem>{Title,Desc,Confirm}` so the dialog copy
 /// follows the UI language.
-fn policy(operation: &str) -> Result<OperationPolicy, AppError> {
+pub fn policy(operation: &str) -> Result<OperationPolicy, AppError> {
     let (risk, stem) = match operation {
         "git_reset" => (OperationRisk::HistoryRewrite, "resetRepository"),
         "git_clean" => (OperationRisk::Destructive, "deleteUntrackedFiles"),
@@ -55,9 +55,32 @@ fn policy(operation: &str) -> Result<OperationPolicy, AppError> {
         "git_cherry_pick" | "git_cherry_pick_range" => {
             (OperationRisk::HistoryRewrite, "cherryPickCommits")
         }
-        "task_workspace_execute" | "push_all" | "push_ahead" | "sync_all" => {
-            (OperationRisk::BatchDestructive, "runBatchGitOperation")
+        "task_workspace_execute"
+        | "push_all"
+        | "push_ahead"
+        | "sync_all"
+        | "pull_all"
+        | "pull_behind" => (OperationRisk::BatchDestructive, "runBatchGitOperation"),
+        "git_discard_file" => (OperationRisk::Destructive, "discardFile"),
+        "switch_branch" => (OperationRisk::Destructive, "switchBranch"),
+        "git_stash_pop" => (OperationRisk::Destructive, "stashPop"),
+        "git_remove_remote" => (OperationRisk::Destructive, "removeRemote"),
+        "git_set_remote_url" => (OperationRisk::Destructive, "setRemoteUrl"),
+        "git_resolve_conflict" => (OperationRisk::Destructive, "resolveConflict"),
+        "git_checkout_commit" => (OperationRisk::Destructive, "checkoutCommit"),
+        "git_abort_merge" | "git_abort_cherry_pick" | "git_rebase_abort" | "git_revert_abort" => {
+            (OperationRisk::Destructive, "abortOperation")
         }
+        "git_merge_continue"
+        | "git_cherry_pick_continue"
+        | "git_rebase_continue"
+        | "git_rebase_skip"
+        | "git_revert_continue" => (OperationRisk::Destructive, "continueOperation"),
+        "git_bisect_start" | "git_bisect_good" | "git_bisect_bad" => {
+            (OperationRisk::Destructive, "bisectStart")
+        }
+        "git_bisect_reset" => (OperationRisk::HistoryRewrite, "bisectReset"),
+        "git_prune_worktrees" => (OperationRisk::Destructive, "pruneWorktrees"),
         _ => {
             return Err(AppError::NotFound(crate::i18n::tl(
                 "backend.policy.unknownPolicy",
@@ -79,6 +102,14 @@ fn policy(operation: &str) -> Result<OperationPolicy, AppError> {
         requires_confirmation: true,
         allow_skip_confirmation: false,
     })
+}
+
+/// Like [`policy`] but returns `None` for operations that are not destructive
+/// (they carry no confirmation policy). Lets the operation manager ask
+/// "does this operation require confirmation?" without treating a
+/// non-destructive op name as an error.
+pub fn policy_opt(operation: &str) -> Option<OperationPolicy> {
+    policy(operation).ok()
 }
 
 #[tauri::command]
@@ -119,6 +150,25 @@ mod tests {
         assert!(!preview.policy.allow_skip_confirmation);
     }
 
+    /// GATE E2: `git_discard_file` deleted worktree content with no policy
+    /// arm at all, so the confirmation dialog could not even be rendered.
+    #[test]
+    fn discard_file_policy_resolves_in_both_languages() {
+        use crate::i18n;
+        let p = super::policy("git_discard_file").expect("git_discard_file must have a policy");
+        assert!(p.requires_confirmation);
+        assert!(!p.allow_skip_confirmation);
+        assert_eq!(p.risk, OperationRisk::Destructive);
+        assert_ne!(p.title, "backend.policy.discardFileTitle");
+        assert_ne!(p.description, "backend.policy.discardFileDesc");
+        assert_ne!(p.confirm_label, "backend.policy.discardFileConfirm");
+        // zh-CN must resolve too (the same key lookup, different table).
+        assert_ne!(
+            i18n::t("zh-CN", "backend.policy.discardFileTitle", &[]),
+            "backend.policy.discardFileTitle"
+        );
+    }
+
     #[test]
     fn rejects_unknown_operations_and_empty_impact_lists() {
         assert!(get_operation_preview("unknown".to_string(), vec![]).is_err());
@@ -149,6 +199,18 @@ mod tests {
             "deleteRemoteBranch",
             "cherryPickCommits",
             "runBatchGitOperation",
+            "discardFile",
+            "switchBranch",
+            "stashPop",
+            "removeRemote",
+            "setRemoteUrl",
+            "resolveConflict",
+            "checkoutCommit",
+            "abortOperation",
+            "continueOperation",
+            "bisectStart",
+            "bisectReset",
+            "pruneWorktrees",
         ];
         for stem in stems {
             for suffix in ["Title", "Desc", "Confirm"] {

@@ -163,6 +163,8 @@
       "endpoint": "API Endpoint",
       "endpointAria": "API Endpoint",
       "endpointHint": "OpenAI-compatible endpoint. Works with OpenAI, Azure, local models (Ollama), etc.",
+      "allowLocal": "Allow local network endpoints",
+      "allowLocalHint": "Required for local models such as Ollama (127.0.0.1 / LAN). Disabled by default to prevent SSRF.",
       "apiKey": "API Key",
       "apiKeyAria": "API Key",
       "showKey": "Show API key",
@@ -192,7 +194,10 @@
       "maxTokensAria": "Max Tokens",
       "save": "Save LLM Settings",
       "unavailable": "Settings unavailable",
-      "failLoad": "Failed to load LLM settings: {{error}}"
+      "failLoad": "Failed to load LLM settings: {{error}}",
+      "keySaveFailed": "Could not store the API key in the OS Keychain: {{error}}",
+      "keyStored": "A key is stored in the OS Keychain. Leave this empty to keep it; type a new one to replace it.",
+      "keyNotStored": "No key stored yet."
     },
     "credentials": {
       "title": "Git Credentials",
@@ -214,7 +219,10 @@
       "failLoad": "Failed to load credentials: {{error}}",
       "failSave": "Failed to save credential: {{error}}",
       "failDelete": "Failed to delete credential: {{error}}",
-      "allProjectsSuffix": " · all projects"
+      "allProjectsSuffix": " · all projects",
+      "storeKeychain": "in Keychain",
+      "storePlaintext": "stored on disk (not yet migrated)",
+      "storeNone": "no secret"
     },
     "tray": {
       "intro": "Choose what the status-bar icon offers on right-click. Actions run directly — the main window stays out of the way.",
@@ -1877,7 +1885,11 @@
       "noDiff": "No differences found between branches.",
       "notEnabled": "AI is not enabled. Go to Settings to configure LLM.",
       "emptyResponse": "The model returned an empty review. Try again, or pick a model that streams text content.",
-      "noModels": "The endpoint {{endpoint}} returned no models. Check the base URL and API key."
+      "noModels": "The endpoint {{endpoint}} returned no models. Check the base URL and API key.",
+      "confirmNetworkChangeTitle": "Confirm LLM network change",
+      "confirmNetworkChangeBoth": "This allows the app to reach LLM services on your local network and changes the LLM endpoint. Any saved API key is kept and will be used with the new endpoint:\n\nFrom: {{from}}\nTo: {{to}}\n\nThe key is not deleted. Cancel keeps the current settings and the saved key.\n\nContinue?",
+      "confirmNetworkChangeLocal": "This allows the app to reach LLM services on your local network, including sending any saved API key over plain HTTP to a local address.\n\nThe key is kept. Cancel keeps the current settings.\n\nContinue?",
+      "confirmNetworkChangeEndpoint": "This changes the LLM endpoint. Any saved API key is kept and will be used with the new endpoint.\n\nFrom: {{from}}\nTo: {{to}}\n\nThe key is not deleted. Cancel keeps the current endpoint and the saved key.\n\nContinue?"
     },
     "hint": {
       "credentials": "check the credentials for this remote in Settings, or use an SSH key",
@@ -1927,6 +1939,42 @@
       "runBatchGitOperationTitle": "Run batch Git operation",
       "runBatchGitOperationDesc": "This writes repository state across every listed project. Review the exact project set before continuing.",
       "runBatchGitOperationConfirm": "Run batch operation",
+      "discardFileTitle": "Discard file changes",
+      "discardFileDesc": "This permanently overwrites the selected file in the working tree with the committed version. Uncommitted changes to that file are lost.",
+      "discardFileConfirm": "Discard changes",
+      "switchBranchTitle": "Switch branch",
+      "switchBranchDesc": "This changes the checked-out branch and rewrites the working tree. Uncommitted changes that conflict with the target branch are lost.",
+      "switchBranchConfirm": "Switch branch",
+      "stashPopTitle": "Pop stash",
+      "stashPopDesc": "This applies a stash to the working tree. On conflict the stash entry is dropped and its changes may be lost.",
+      "stashPopConfirm": "Pop stash",
+      "removeRemoteTitle": "Remove remote",
+      "removeRemoteDesc": "This permanently removes the selected remote and its tracking configuration from this repository.",
+      "removeRemoteConfirm": "Remove remote",
+      "setRemoteUrlTitle": "Change remote URL",
+      "setRemoteUrlDesc": "This rewrites where this repository fetches from and pushes to. A wrong URL can send your commits somewhere unintended.",
+      "setRemoteUrlConfirm": "Change remote URL",
+      "resolveConflictTitle": "Resolve conflict",
+      "resolveConflictDesc": "This overwrites the selected conflicted file with one side of the conflict and stages it. The other side's content is discarded.",
+      "resolveConflictConfirm": "Resolve conflict",
+      "checkoutCommitTitle": "Check out commit",
+      "checkoutCommitDesc": "This detaches HEAD at the selected commit and rewrites the working tree to match it.",
+      "checkoutCommitConfirm": "Check out commit",
+      "abortOperationTitle": "Abort operation",
+      "abortOperationDesc": "This abandons the operation in progress and discards the work already applied to the working tree.",
+      "abortOperationConfirm": "Abort operation",
+      "continueOperationTitle": "Continue operation",
+      "continueOperationDesc": "This completes or skips the operation in progress, rewriting the working tree and the index with the remaining changes.",
+      "continueOperationConfirm": "Continue operation",
+      "bisectStartTitle": "Start bisect",
+      "bisectStartDesc": "This checks out commits in the working tree while searching for the first bad commit. Your current checkout is left behind.",
+      "bisectStartConfirm": "Start bisect",
+      "bisectResetTitle": "Reset bisect",
+      "bisectResetDesc": "This ends the bisect session and runs a hard reset, discarding uncommitted work in the working tree.",
+      "bisectResetConfirm": "Reset bisect",
+      "pruneWorktreesTitle": "Prune worktrees",
+      "pruneWorktreesDesc": "This permanently removes worktree administrative entries whose directories are already gone.",
+      "pruneWorktreesConfirm": "Prune worktrees",
       "unknownPolicy": "No destructive-operation policy is registered for '{{operation}}'",
       "emptyImpact": "A destructive operation must name at least one affected target"
     },
@@ -1986,6 +2034,26 @@
       "reusedWorktree": "Reused worktree {{path}}",
       "executionFailed": "Execution failed: {{error}}. Starting branch was {{start_branch}}.",
       "taskExecutionFailed": "Task execution failed: {{error}}"
+    },
+    "startup": {
+      "securityProjectName": "Security",
+      "gitCredentialMigrationFailed": "Git credential migration to the Keychain failed: {{error}}. The credentials remain on disk.",
+      "llmKeyMigrationFailed": "LLM API key migration to the Keychain failed: {{error}}. The key remains in the settings file."
+    },
+    "archive": {
+      "overwriteTitle": "Replace existing archive?",
+      "overwriteBody": "An archive already exists at {{path}}.\n\nReplacing it permanently overwrites that file."
+    },
+    "indexLock": {
+      "recovery": "Git Switcher never deletes {{path}} automatically: another Git client (an IDE, a terminal, a hook) may still be using this repository, and deleting the lock could corrupt the index. Close every Git client that has this repository open, make sure no Git command is still running, then delete the file manually. If unsure, restart this application and the other Git tools first."
+    },
+    "confirm": {
+      "deleteTitle": "Delete permanently?",
+      "deleteBody": "{{target}} will be permanently deleted. This cannot be undone.",
+      "replaceKeyTitle": "Replace the stored API key?",
+      "replaceKeyBody": "An LLM API key is already stored in the OS Keychain. Replacing it permanently discards the previous key.",
+      "registerRootsTitle": "Register project roots?",
+      "registerRootsBody": "{{action}} will be registered as project roots. This lets Git Switcher open a terminal there and read and write files inside them.\n\n{{roots}}"
     }
   },
   "scriptPicker": {

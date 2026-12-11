@@ -5,7 +5,11 @@ edition = "2021"
 
 [lib]
 name = "git_switcher_lib"
-crate-type = ["lib", "cdylib", "staticlib"]
+# Desktop-only project (no `gen/apple` or `gen/android`): `staticlib` exists
+# for iOS and produced an unused ~611 MB `.a` in every dev build; `cdylib` is
+# for Android and is kept only in case mobile targets are added later. The
+# desktop binary and tests link the plain `lib` (rlib).
+crate-type = ["lib", "cdylib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -39,6 +43,14 @@ log = "0.4"
 env_logger = "0.11"
 dashmap = "6"
 keyring = "3"
+# GATE A / A1: `keyring` ships NO platform backend by default — without one it
+# falls back to the process-local `mock` credential store, whose state lives in
+# the `Entry` value and is dropped with it. That made `is_available()` a false
+# positive, made every read through a fresh `Entry` return `NoEntry`, and made
+# the LLM-key migration "verify" against the same `Entry` it had just written,
+# so it cleared the plaintext key while storing nothing. The real backend is
+# selected per target below so non-macOS builds are not forced to compile
+# `security-framework`.
 futures-util = "0.3"
 grep = "0.3"
 portable-pty = "0.8"
@@ -53,6 +65,9 @@ sys-locale = "0.3"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Real macOS Keychain backend for `keyring` (GATE A / A1). Without this feature
+# the crate resolves to its in-memory mock store.
+keyring = { version = "3", features = ["apple-native"] }
 objc2 = "0.6"
 # Used to restore the Dock / app-switcher icon after an activation-policy
 # flip; already in the dependency graph via tao, so no new version is pulled.
@@ -70,3 +85,23 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+
+# Dev-profile artifact size control.
+#
+# A clean `tauri dev` / `cargo test` build of this dependency graph
+# (tauri + wry + bundled sqlite + libgit2) produced ~6 GB under
+# src-tauri/target/debug, dominated by full DWARF debug info in dependency
+# rlib/staticlib artifacts (measured on this crate: deps 4.4 GB,
+# incremental 1.1 GB, build scripts 416 MB). Cargo never prunes stale
+# artifacts in target/debug, so repeated rebuilds only add to it.
+#
+# Keep file:line tables for this crate so our own backtraces still resolve,
+# and drop debug info for dependencies, which are the bulk of the bytes.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false

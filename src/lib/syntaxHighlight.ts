@@ -3,7 +3,7 @@
  * No external dependencies — escapes HTML first, then wraps tokens in <span>.
  */
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
