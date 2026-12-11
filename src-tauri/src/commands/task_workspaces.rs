@@ -448,212 +448,255 @@ fn branch_and_head(repo: &git2::Repository) -> (Option<String>, Option<String>) 
 pub async fn execute_task_workspace_plan(
     plan: crate::models::TaskWorkspacePlan,
     continue_on_failure: Option<bool>,
+    app: tauri::AppHandle,
     db: State<'_, Database>,
+    ops: State<'_, crate::services::OpManager>,
 ) -> Result<crate::models::TaskWorkspaceExecution, AppError> {
     let continue_on_failure = continue_on_failure.unwrap_or(false);
     let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let mut outcomes = Vec::new();
-        let mut stopped = false;
 
-        for planned in plan.entries {
-            let entry = planned.entry.entry;
-            let project = planned.entry.project;
-            let now = Utc::now().to_rfc3339();
-            let mut outcome = crate::models::TaskWorkspaceOutcome {
-                id: Uuid::new_v4().to_string(),
-                workspace_id: plan.workspace_id.clone(),
-                entry_id: entry.id.clone(),
-                state: crate::models::TaskExecutionState::Pending,
-                message: String::new(),
-                start_branch: planned.observed_branch.clone(),
-                start_head: planned.observed_head.clone(),
-                result_branch: None,
-                worktree_path: entry.worktree_path.clone(),
-                created_at: now,
-            };
+    // GATE E2/E5: a workspace plan switches branches, creates branches and
+    // adds worktrees across one or more repositories. Route the whole fan-out
+    // through OpManager so it is confirmation-gated, repo-fenced, cancellable
+    // only where honest, and recorded as ONE operation with ONE terminal event.
+    let targets: Vec<String> = plan
+        .entries
+        .iter()
+        .map(|planned| planned.entry.project.path.clone())
+        .collect();
+    if targets.is_empty() {
+        // A no-op plan changes nothing, so there is nothing to confirm. This
+        // also keeps the confirmation-gated Batch kind from rejecting an
+        // empty target list for a plan that has no work to do.
+        return Ok(crate::models::TaskWorkspaceExecution {
+            workspace_id: plan.workspace_id,
+            executed_at: Utc::now().to_rfc3339(),
+            outcomes: Vec::new(),
+        });
+    }
+    let repos: Vec<std::path::PathBuf> = targets.iter().map(std::path::PathBuf::from).collect();
+    // The batch fan-out is classified once, in `OpKind::cancellation_class`, and
+    // that classification is the ceiling: passing `true` here could not widen it.
+    let kind = crate::services::op_manager::OpKind::Batch(
+        crate::services::op_manager::BatchKind::TaskWorkspaceExecute,
+    );
+    ops.run_multi_with_env(
+        kind,
+        &repos,
+        std::sync::Arc::new(crate::services::op_manager::AppEnv::new(app.clone())),
+        None,
+        &targets,
+        std::time::Duration::from_secs(600),
+        // The GitService mutators below observe no cancel token, so a cancel
+        // request must never be reported as a completed mutation. The kind
+        // classification already says so; this keeps the call site explicit.
+        kind.cancellation_class().is_cancellable(),
+        move |_cancel| {
+            let mut outcomes = Vec::new();
+            let mut stopped = false;
 
-            if stopped {
-                outcome.state = crate::models::TaskExecutionState::Skipped;
-                outcome.message = crate::i18n::tl("backend.taskws.skippedAfterFailure", &[]);
-            } else if !matches!(
-                planned.status,
-                crate::models::PreflightStatus::Ready | crate::models::PreflightStatus::Warning
-            ) {
-                outcome.state = crate::models::TaskExecutionState::Skipped;
-                outcome.message = crate::i18n::tl(
-                    "backend.taskws.preflightBlocked",
-                    &[("status", &format!("{:?}", planned.status))],
-                );
-                stopped = !continue_on_failure;
-            } else {
-                match git2::Repository::open(&project.path) {
-                    Err(error) => {
-                        outcome.state = crate::models::TaskExecutionState::Failed;
-                        outcome.message = crate::i18n::tl(
-                            "backend.taskws.repoUnavailable",
-                            &[("error", error.to_string().as_str())],
-                        );
-                        stopped = !continue_on_failure;
-                    }
-                    Ok(repo) => {
-                        let (current_branch, current_head) = branch_and_head(&repo);
-                        if current_branch != planned.observed_branch
-                            || current_head != planned.observed_head
-                        {
+            for planned in plan.entries {
+                let entry = planned.entry.entry;
+                let project = planned.entry.project;
+                let now = Utc::now().to_rfc3339();
+                let mut outcome = crate::models::TaskWorkspaceOutcome {
+                    id: Uuid::new_v4().to_string(),
+                    workspace_id: plan.workspace_id.clone(),
+                    entry_id: entry.id.clone(),
+                    state: crate::models::TaskExecutionState::Pending,
+                    message: String::new(),
+                    start_branch: planned.observed_branch.clone(),
+                    start_head: planned.observed_head.clone(),
+                    result_branch: None,
+                    worktree_path: entry.worktree_path.clone(),
+                    created_at: now,
+                };
+
+                if stopped {
+                    outcome.state = crate::models::TaskExecutionState::Skipped;
+                    outcome.message = crate::i18n::tl("backend.taskws.skippedAfterFailure", &[]);
+                } else if !matches!(
+                    planned.status,
+                    crate::models::PreflightStatus::Ready | crate::models::PreflightStatus::Warning
+                ) {
+                    outcome.state = crate::models::TaskExecutionState::Skipped;
+                    outcome.message = crate::i18n::tl(
+                        "backend.taskws.preflightBlocked",
+                        &[("status", &format!("{:?}", planned.status))],
+                    );
+                    stopped = !continue_on_failure;
+                } else {
+                    match git2::Repository::open(&project.path) {
+                        Err(error) => {
                             outcome.state = crate::models::TaskExecutionState::Failed;
-                            outcome.message = crate::i18n::tl("backend.taskws.stateChanged", &[]);
+                            outcome.message = crate::i18n::tl(
+                                "backend.taskws.repoUnavailable",
+                                &[("error", error.to_string().as_str())],
+                            );
                             stopped = !continue_on_failure;
-                        } else {
-                            outcome.state = crate::models::TaskExecutionState::Running;
-                            let operation = match entry.strategy {
-                                TaskStrategy::RetainCurrent => {
-                                    Ok(crate::i18n::tl("backend.taskws.keptCurrent", &[]))
-                                }
-                                TaskStrategy::SwitchExisting => entry
-                                    .target_branch
-                                    .as_deref()
-                                    .ok_or_else(|| {
-                                        AppError::Other(crate::i18n::tl(
-                                            "backend.taskws.targetRequired",
-                                            &[],
-                                        ))
-                                    })
-                                    .and_then(|branch| {
+                        }
+                        Ok(repo) => {
+                            let (current_branch, current_head) = branch_and_head(&repo);
+                            if current_branch != planned.observed_branch
+                                || current_head != planned.observed_head
+                            {
+                                outcome.state = crate::models::TaskExecutionState::Failed;
+                                outcome.message =
+                                    crate::i18n::tl("backend.taskws.stateChanged", &[]);
+                                stopped = !continue_on_failure;
+                            } else {
+                                outcome.state = crate::models::TaskExecutionState::Running;
+                                let operation = match entry.strategy {
+                                    TaskStrategy::RetainCurrent => {
+                                        Ok(crate::i18n::tl("backend.taskws.keptCurrent", &[]))
+                                    }
+                                    TaskStrategy::SwitchExisting => {
+                                        entry
+                                            .target_branch
+                                            .as_deref()
+                                            .ok_or_else(|| {
+                                                AppError::Other(crate::i18n::tl(
+                                                    "backend.taskws.targetRequired",
+                                                    &[],
+                                                ))
+                                            })
+                                            .and_then(|branch| {
+                                                crate::services::GitService::switch_branch(
+                                                    &project.path,
+                                                    branch,
+                                                )
+                                                .map(|_| {
+                                                    crate::i18n::tl(
+                                                        "backend.taskws.switched",
+                                                        &[("branch", branch)],
+                                                    )
+                                                })
+                                            })
+                                    }
+                                    TaskStrategy::CreateBranch => {
+                                        let target =
+                                            entry.target_branch.as_deref().ok_or_else(|| {
+                                                AppError::Other(crate::i18n::tl(
+                                                    "backend.taskws.targetRequired",
+                                                    &[],
+                                                ))
+                                            })?;
+                                        let base =
+                                            entry.base_branch.as_deref().ok_or_else(|| {
+                                                AppError::Other(crate::i18n::tl(
+                                                    "backend.taskws.baseRequired",
+                                                    &[],
+                                                ))
+                                            })?;
+                                        if repo
+                                            .find_branch(target, git2::BranchType::Local)
+                                            .is_err()
+                                        {
+                                            crate::services::GitService::create_branch(
+                                                &project.path,
+                                                target,
+                                                Some(base),
+                                            )?;
+                                        }
                                         crate::services::GitService::switch_branch(
                                             &project.path,
-                                            branch,
-                                        )
-                                        .map(|_| {
-                                            crate::i18n::tl(
-                                                "backend.taskws.switched",
-                                                &[("branch", branch)],
-                                            )
-                                        })
-                                    }),
-                                TaskStrategy::CreateBranch => {
-                                    let target =
-                                        entry.target_branch.as_deref().ok_or_else(|| {
-                                            AppError::Other(crate::i18n::tl(
-                                                "backend.taskws.targetRequired",
-                                                &[],
-                                            ))
-                                        })?;
-                                    let base = entry.base_branch.as_deref().ok_or_else(|| {
-                                        AppError::Other(crate::i18n::tl(
-                                            "backend.taskws.baseRequired",
-                                            &[],
-                                        ))
-                                    })?;
-                                    if repo.find_branch(target, git2::BranchType::Local).is_err() {
-                                        crate::services::GitService::create_branch(
-                                            &project.path,
                                             target,
-                                            Some(base),
                                         )?;
-                                    }
-                                    crate::services::GitService::switch_branch(
-                                        &project.path,
-                                        target,
-                                    )?;
-                                    Ok(crate::i18n::tl(
-                                        "backend.taskws.preparedBranch",
-                                        &[("branch", target)],
-                                    ))
-                                }
-                                TaskStrategy::CreateWorktree => {
-                                    let worktree_path =
-                                        entry.worktree_path.as_deref().ok_or_else(|| {
-                                            AppError::Other(crate::i18n::tl(
-                                                "backend.taskws.worktreePathRequired",
-                                                &[],
-                                            ))
-                                        })?;
-                                    let name = std::path::Path::new(worktree_path)
-                                        .file_name()
-                                        .and_then(|value| value.to_str())
-                                        .ok_or_else(|| {
-                                            AppError::Other(crate::i18n::tl(
-                                                "backend.taskws.worktreePathMustEndInDir",
-                                                &[],
-                                            ))
-                                        })?;
-                                    crate::services::GitService::add_worktree_at(
-                                        &project.path,
-                                        std::path::Path::new(worktree_path),
-                                        name,
-                                        entry.target_branch.as_deref(),
-                                        true,
-                                    )?;
-                                    Ok(crate::i18n::tl(
-                                        "backend.taskws.createdWorktree",
-                                        &[("path", worktree_path)],
-                                    ))
-                                }
-                                TaskStrategy::ReuseWorktree => {
-                                    let worktree_path =
-                                        entry.worktree_path.as_deref().ok_or_else(|| {
-                                            AppError::Other(crate::i18n::tl(
-                                                "backend.taskws.worktreePathRequired",
-                                                &[],
-                                            ))
-                                        })?;
-                                    if std::path::Path::new(worktree_path).exists() {
                                         Ok(crate::i18n::tl(
-                                            "backend.taskws.reusedWorktree",
+                                            "backend.taskws.preparedBranch",
+                                            &[("branch", target)],
+                                        ))
+                                    }
+                                    TaskStrategy::CreateWorktree => {
+                                        let worktree_path =
+                                            entry.worktree_path.as_deref().ok_or_else(|| {
+                                                AppError::Other(crate::i18n::tl(
+                                                    "backend.taskws.worktreePathRequired",
+                                                    &[],
+                                                ))
+                                            })?;
+                                        let name = std::path::Path::new(worktree_path)
+                                            .file_name()
+                                            .and_then(|value| value.to_str())
+                                            .ok_or_else(|| {
+                                                AppError::Other(crate::i18n::tl(
+                                                    "backend.taskws.worktreePathMustEndInDir",
+                                                    &[],
+                                                ))
+                                            })?;
+                                        crate::services::GitService::add_worktree_at(
+                                            &project.path,
+                                            std::path::Path::new(worktree_path),
+                                            name,
+                                            entry.target_branch.as_deref(),
+                                            true,
+                                        )?;
+                                        Ok(crate::i18n::tl(
+                                            "backend.taskws.createdWorktree",
                                             &[("path", worktree_path)],
                                         ))
-                                    } else {
-                                        Err(AppError::NotFound(crate::i18n::tl(
-                                            "backend.taskws.worktreePathMissing",
-                                            &[],
-                                        )))
                                     }
-                                }
-                            };
-                            match operation {
-                                Ok(message) => {
-                                    let repo = git2::Repository::open(&project.path).ok();
-                                    outcome.result_branch =
-                                        repo.as_ref().and_then(|value| branch_and_head(value).0);
-                                    outcome.state = crate::models::TaskExecutionState::Succeeded;
-                                    outcome.message = message;
-                                }
-                                Err(error) => {
-                                    outcome.state = crate::models::TaskExecutionState::Failed;
-                                    outcome.message = crate::i18n::tl(
-                                        "backend.taskws.executionFailed",
-                                        &[
-                                            ("error", error.to_string().as_str()),
-                                            (
-                                                "start_branch",
-                                                &format!("{:?}", outcome.start_branch),
-                                            ),
-                                        ],
-                                    );
-                                    stopped = !continue_on_failure;
+                                    TaskStrategy::ReuseWorktree => {
+                                        let worktree_path =
+                                            entry.worktree_path.as_deref().ok_or_else(|| {
+                                                AppError::Other(crate::i18n::tl(
+                                                    "backend.taskws.worktreePathRequired",
+                                                    &[],
+                                                ))
+                                            })?;
+                                        if std::path::Path::new(worktree_path).exists() {
+                                            Ok(crate::i18n::tl(
+                                                "backend.taskws.reusedWorktree",
+                                                &[("path", worktree_path)],
+                                            ))
+                                        } else {
+                                            Err(AppError::NotFound(crate::i18n::tl(
+                                                "backend.taskws.worktreePathMissing",
+                                                &[],
+                                            )))
+                                        }
+                                    }
+                                };
+                                match operation {
+                                    Ok(message) => {
+                                        let repo = git2::Repository::open(&project.path).ok();
+                                        outcome.result_branch = repo
+                                            .as_ref()
+                                            .and_then(|value| branch_and_head(value).0);
+                                        outcome.state =
+                                            crate::models::TaskExecutionState::Succeeded;
+                                        outcome.message = message;
+                                    }
+                                    Err(error) => {
+                                        outcome.state = crate::models::TaskExecutionState::Failed;
+                                        outcome.message = crate::i18n::tl(
+                                            "backend.taskws.executionFailed",
+                                            &[
+                                                ("error", error.to_string().as_str()),
+                                                (
+                                                    "start_branch",
+                                                    &format!("{:?}", outcome.start_branch),
+                                                ),
+                                            ],
+                                        );
+                                        stopped = !continue_on_failure;
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                db.insert_task_workspace_outcome(&outcome)?;
+                outcomes.push(outcome);
             }
-            db.insert_task_workspace_outcome(&outcome)?;
-            outcomes.push(outcome);
-        }
-        Ok(crate::models::TaskWorkspaceExecution {
-            workspace_id: plan.workspace_id,
-            executed_at: Utc::now().to_rfc3339(),
-            outcomes,
-        })
-    })
+            Ok(crate::models::TaskWorkspaceExecution {
+                workspace_id: plan.workspace_id,
+                executed_at: Utc::now().to_rfc3339(),
+                outcomes,
+            })
+        },
+    )
     .await
-    .map_err(|error| {
-        AppError::Other(crate::i18n::tl(
-            "backend.taskws.taskExecutionFailed",
-            &[("error", error.to_string().as_str())],
-        ))
-    })?
 }
 
 #[tauri::command]

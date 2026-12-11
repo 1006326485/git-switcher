@@ -14,7 +14,7 @@ pub trait GitBackend {
     // Branch operations
     fn switch_branch(path: &str, branch_name: &str) -> Result<(), AppError>;
     fn create_branch(path: &str, name: &str, from_branch: Option<&str>) -> Result<(), AppError>;
-    fn delete_branch(path: &str, name: &str) -> Result<(), AppError>;
+    fn delete_branch(path: &str, name: &str, force: bool) -> Result<(), AppError>;
     fn merge_branch(path: &str, branch_name: &str) -> Result<MergeResult, AppError>;
 
     // Working tree

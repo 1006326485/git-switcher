@@ -8,8 +8,8 @@ interface AddProjectDialogProps {
   open: boolean;
   onClose: () => void;
   onAddProject: (path: string) => Promise<ProjectDetail>;
-  onImportWorkspace: (filePath: string) => Promise<ProjectDetail[]>;
-  onInitProject: (path: string, name: string) => Promise<ProjectDetail>;
+  onImportWorkspace: (filePath: string | null) => Promise<ProjectDetail[] | null>;
+  onInitProject: (path: string | null, name: string) => Promise<ProjectDetail | null>;
 }
 
 type Tab = "add" | "init";
@@ -44,15 +44,15 @@ export const AddProjectDialog = memo(function AddProjectDialog({
     }
   }, [onAddProject, onClose]);
 
+  // P1 §9: the backend owns the workspace-file dialog, so we do not pre-pick
+  // here (that would double-dialog). `null` from the callback = cancelled.
   const handleImportWorkspace = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const filePath = await api.pickWorkspaceFile();
-      if (filePath) {
-        await onImportWorkspace(filePath);
-        onClose();
-      }
+      const imported = await onImportWorkspace(null);
+      if (imported === null) return;
+      onClose();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -60,12 +60,15 @@ export const AddProjectDialog = memo(function AddProjectDialog({
     }
   }, [onImportWorkspace, onClose]);
 
+  // P1 §9: initializing asks the backend to open its own folder dialog; the
+  // typed path is only a start-directory hint (it can never choose the target).
   const handleInit = useCallback(async () => {
-    if (!initPath || !initName) return;
+    if (!initName) return;
     setLoading(true);
     setError(null);
     try {
-      await onInitProject(initPath, initName);
+      const detail = await onInitProject(initPath.trim() || null, initName.trim());
+      if (detail === null) return; // native dialog cancelled
       setInitPath("");
       setInitName("");
       onClose();
@@ -75,17 +78,6 @@ export const AddProjectDialog = memo(function AddProjectDialog({
       setLoading(false);
     }
   }, [initPath, initName, onInitProject, onClose]);
-
-  const handlePickInitPath = useCallback(async () => {
-    const path = await api.pickDirectory();
-    if (path) {
-      setInitPath(path);
-      if (!initName) {
-        const parts = path.split(/[/\\]/);
-        setInitName(parts[parts.length - 1] || "");
-      }
-    }
-  }, [initName]);
 
   if (!open) return null;
 
@@ -139,22 +131,14 @@ export const AddProjectDialog = memo(function AddProjectDialog({
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                 {t("addProject.pathLabel")}
               </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={initPath}
-                  onChange={(e) => setInitPath(e.target.value)}
-                  placeholder="/path/to/new/repo"
-                  aria-label={t("addProject.pathAria")}
-                  className="flex-1 px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-1)] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-                />
-                <button
-                  onClick={handlePickInitPath}
-                  className="px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-2)] hover:bg-gray-200 dark:hover:bg-gray-600 text-sm transition-colors duration-150"
-                >
-                  {t("addProject.browse")}
-                </button>
-              </div>
+              <input
+                type="text"
+                value={initPath}
+                onChange={(e) => setInitPath(e.target.value)}
+                placeholder="/path/to/start/in (optional)"
+                aria-label={t("addProject.pathAria")}
+                className="w-full px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--surface-1)] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+              />
             </div>
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
@@ -171,7 +155,7 @@ export const AddProjectDialog = memo(function AddProjectDialog({
             </div>
             <button
               onClick={handleInit}
-              disabled={loading || !initPath || !initName}
+              disabled={loading || !initName}
               className="w-full px-4 py-2.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:bg-gray-400 text-white font-medium text-sm transition-colors duration-150"
             >
               {loading ? t("addProject.creating") : t("addProject.initRepo")}

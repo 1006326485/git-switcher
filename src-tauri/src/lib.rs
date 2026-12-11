@@ -31,6 +31,12 @@ use tauri::{Emitter, Listener, Manager, RunEvent};
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    // TERM-C3: a panic on any thread must not orphan every terminal shell. The
+    // hook chains the previous hook and does a best-effort, identity-validated
+    // kill of the tracked terminal process groups. It cannot cover SIGKILL,
+    // SIGSEGV, abort or a machine crash — nothing in-process can.
+    commands::terminal::install_emergency_cleanup();
+
     let app_data_dir = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("git-switcher");
@@ -39,12 +45,61 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let settings_store = SettingsStore::new(&app_data_dir);
 
+    // SEC-1: move any plaintext git credentials into the OS Keychain (write →
+    // verify → clear). Non-fatal: on failure the plaintext stays and we retry
+    // next launch. Then prime the in-memory credential cache from the DB.
+    //
+    // GATE A: a migration that could not be completed must be visible to the user,
+    // not only to the log — otherwise a credential still sitting in plaintext is
+    // discoverable only through the storage-status badge in the settings UI.
+    let notification_store = commands::NotificationStore::new();
+    let mut startup_warnings: Vec<String> = Vec::new();
+
+    match services::credential_store::migrate_credentials(
+        &database,
+        &services::credential_store::KeychainBackend,
+    ) {
+        Ok(n) if n > 0 => log::info!("Migrated {} git credential(s) to the OS Keychain", n),
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("Git credential migration skipped: {}", e);
+            startup_warnings.push(crate::i18n::tl(
+                "backend.startup.gitCredentialMigrationFailed",
+                &[("error", e.to_string().as_str())],
+            ));
+        }
+    }
+    if let Ok(all) = database.get_git_credentials() {
+        services::GitService::set_git_credentials(all);
+    }
+
+    // SEC-2: move a legacy plaintext LLM API key into the OS Keychain.
+    if let Err(e) = settings_store.migrate_llm_key() {
+        log::warn!("LLM API key migration skipped: {}", e);
+        startup_warnings.push(crate::i18n::tl(
+            "backend.startup.llmKeyMigrationFailed",
+            &[("error", e.to_string().as_str())],
+        ));
+    }
+
+    for message in startup_warnings {
+        tauri::async_runtime::block_on(notification_store.push(
+            crate::i18n::tl("backend.startup.securityProjectName", &[]),
+            "security".to_string(),
+            message,
+        ));
+    }
+
     let bg_service = BackgroundService::new(300);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_shell::init())
+        // GATE D2: `tauri_plugin_fs` and `tauri_plugin_shell` are deliberately NOT
+        // registered. Every `fs:*` and `shell:*` permission grant was removed from
+        // src-tauri/capabilities/default.json, so both plugins are unreachable from
+        // the renderer and would only widen the attack surface. All file I/O now
+        // goes through backend commands that validate against registered project
+        // roots (src-tauri/src/commands/projects.rs).
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -58,9 +113,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .manage(settings_store)
         .manage(ActiveOps::default())
         .manage(bg_service)
-        .manage(commands::NotificationStore::new())
+        .manage(notification_store)
         .manage(commands::TerminalManager::default())
         .manage(commands::terminal::ResourceMonitor::default())
+        .manage(crate::services::OpManager::new())
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             // ── Tray icon; the menu is built dynamically (see commands/tray) ──
@@ -335,6 +391,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::init_git_project,
             commands::export_projects,
             commands::import_projects,
+            commands::export_projects_file,
+            commands::import_projects_file,
             commands::set_project_alias,
             commands::set_project_color,
             commands::set_project_description,
@@ -349,6 +407,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::export_all_settings,
             commands::import_all_settings,
             commands::read_file_text,
+            commands::write_repo_file_text,
             // Git operations
             commands::get_branches,
             commands::get_status,
@@ -407,6 +466,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::push_ahead,
             commands::sync_all,
             commands::cancel_git_op,
+            // Operation lifecycle (confirmation + progress)
+            commands::authorize_operation,
+            commands::list_active_ops,
             // Tag management
             commands::git_list_tags,
             commands::git_create_tag,
@@ -423,6 +485,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::git_resolve_conflict,
             commands::git_abort_merge,
             commands::git_abort_cherry_pick,
+            commands::git_merge_continue,
+            commands::git_cherry_pick_continue,
             commands::git_clean_preview,
             commands::git_clean_execute,
             commands::git_create_patch,
@@ -486,6 +550,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Reflog
             commands::git_get_reflog,
             commands::git_checkout_commit,
+            commands::git_index_lock_status,
             // Gitignore
             commands::get_gitignore,
             commands::save_gitignore,
@@ -539,6 +604,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal_write,
             commands::terminal_resize,
             commands::terminal_close,
+            commands::terminal_claim_session,
+            commands::terminal_claim_sessions,
+            commands::terminal_release_session,
+            commands::terminal_release_sessions,
             commands::terminal_window_dismiss,
             commands::task_manager_snapshot,
         ])
@@ -546,6 +615,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             app.state::<commands::TerminalManager>().kill_all();
+            // Degraded-mode credential files are plaintext on disk; drop them
+            // before the process goes away.
+            services::GitService::cleanup_secret_files();
         }
         // Regular-state fallback: in Accessory (hidden to tray) Reopen never
         // fires — Dock and switcher entries are gone. Kept so a Regular app

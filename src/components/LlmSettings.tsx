@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, memo } from "react";
 import { useTranslation } from "react-i18next";
 import type { LlmConfig } from "../lib/types";
 import { parseError } from "../lib/types";
-import { getSettings, updateSettings, listLlmModels } from "../lib/tauri";
+import { getSettings, updateSettings, listLlmModels, setLlmApiKey } from "../lib/tauri";
 import { SelectDropdown, type SelectOption } from "./ui/SelectDropdown";
 import { Modal, PrimaryButton, popoverAnimation } from "./ui/primitives";
 import { Spinner } from "./ui/loading";
@@ -24,6 +24,7 @@ const FALLBACK_CONFIG: LlmConfig = {
   temperature: 0.3,
   max_tokens: 4096,
   key_in_keychain: false,
+  allow_local_network: false,
 };
 
 interface LlmSettingsProps {
@@ -36,6 +37,10 @@ export const LlmSettings = memo(function LlmSettings({ onError }: LlmSettingsPro
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  // GATE A / A2: the backend never sends the key back, so this only mirrors the
+  // storage state reported by `get_settings`.
+  const [hasStoredKey, setHasStoredKey] = useState(false);
+  const [keyError, setKeyError] = useState<string | null>(null);
   const [promptOpen, setPromptOpen] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -47,10 +52,18 @@ export const LlmSettings = memo(function LlmSettings({ onError }: LlmSettingsPro
     getSettings().then((s) => {
       // Files written before the prompt was editable have no field at all.
       const llm = { ...FALLBACK_CONFIG, ...s.llm, review_prompt: s.llm.review_prompt ?? "" };
-      // The editor edits the text itself, not the stored marker: an
-      // untouched built-in prompt is saved back as "" (see promptToStore),
-      // so it keeps tracking improvements to the default.
-      setConfig({ ...llm, review_prompt: promptEditorValue(llm.review_prompt) });
+      // GATE A / A2: the settings DTO is redacted — it carries `has_api_key`,
+      // never the key. `api_key` in this form is only ever what the user types;
+      // it is deliberately never seeded from the backend.
+      setConfig({
+        ...llm,
+        api_key: "",
+        // The editor edits the text itself, not the stored marker: an
+        // untouched built-in prompt is saved back as "" (see promptToStore),
+        // so it keeps tracking improvements to the default.
+        review_prompt: promptEditorValue(llm.review_prompt),
+      });
+      setHasStoredKey(Boolean(s.llm.has_api_key ?? llm.key_in_keychain));
     }).catch((e) => {
       setLoadFailed(true);
       onErrorRef.current(t("settings.llm.failLoad", { error: String(e) }));
@@ -100,16 +113,50 @@ export const LlmSettings = memo(function LlmSettings({ onError }: LlmSettingsPro
 
   const handleSave = useCallback(async () => {
     setSaving(true);
+    setKeyError(null);
     try {
       const settings = await getSettings();
-      const llm = { ...config, review_prompt: promptToStore(config.review_prompt) };
+      const typedKey = config.api_key.trim();
+      let keyInKeychain = config.key_in_keychain;
+      if (typedKey) {
+        // SEC-2 / GATE A: the key only ever travels through the dedicated
+        // Keychain command. If that fails we stop: the key is NOT written to
+        // settings.json, and the failure is shown to the user instead of
+        // silently downgrading to plaintext storage.
+        try {
+          await setLlmApiKey(typedKey);
+          keyInKeychain = true;
+        } catch (e) {
+          const message = parseError(e);
+          // P0-3 / §10: the backend asks for native confirmation before it
+          // replaces an already-stored key. A declined dialog is a deliberate
+          // no-op, not an error the user needs to see again.
+          if (/cancel/i.test(message)) return;
+          setKeyError(message);
+          onError(t("settings.llm.keySaveFailed", {
+            error: message,
+            defaultValue: "Could not store the API key in the OS Keychain: {{error}}",
+          }));
+          return;
+        }
+      }
+      const llm = {
+        ...config,
+        // Never hand the key back to the settings command — the backend keeps
+        // whatever is already stored and rejects any attempt to set it here.
+        api_key: "",
+        key_in_keychain: keyInKeychain,
+        review_prompt: promptToStore(config.review_prompt),
+      };
       await updateSettings({ ...settings, llm });
+      setConfig((prev) => ({ ...prev, api_key: "", key_in_keychain: keyInKeychain }));
+      if (typedKey) setHasStoredKey(true);
     } catch (e) {
       onError(parseError(e));
     } finally {
       setSaving(false);
     }
-  }, [config, onError]);
+  }, [config, onError, t]);
 
   const toggleEnabled = useCallback(() => update("enabled", !config.enabled), [config.enabled]);
   const toggleShowKey = useCallback(() => setShowKey((v) => !v), []);
@@ -166,6 +213,18 @@ export const LlmSettings = memo(function LlmSettings({ onError }: LlmSettingsPro
             <p className="text-xs text-gray-400 mt-1">
               {t("settings.llm.endpointHint")}
             </p>
+            <label className="flex items-center gap-2 mt-2 text-sm text-gray-700 dark:text-gray-300">
+              <input
+                type="checkbox"
+                checked={config.allow_local_network}
+                onChange={(e) => update("allow_local_network", e.target.checked)}
+                aria-label={t("settings.llm.allowLocal")}
+              />
+              {t("settings.llm.allowLocal")}
+            </label>
+            <p className="text-xs text-gray-400 mt-1">
+              {t("settings.llm.allowLocalHint")}
+            </p>
           </div>
 
           {/* API Key */}
@@ -198,6 +257,24 @@ export const LlmSettings = memo(function LlmSettings({ onError }: LlmSettingsPro
                 )}
               </button>
             </div>
+            <p className="text-xs text-gray-400 mt-1">
+              {hasStoredKey
+                ? t("settings.llm.keyStored", {
+                    defaultValue:
+                      "A key is stored in the OS Keychain. Leave this empty to keep it; type a new one to replace it.",
+                  })
+                : t("settings.llm.keyNotStored", {
+                    defaultValue: "No key stored yet.",
+                  })}
+            </p>
+            {keyError && (
+              <p role="alert" className="text-xs text-red-500 mt-1">
+                {t("settings.llm.keySaveFailed", {
+                  error: keyError,
+                  defaultValue: "Could not store the API key in the OS Keychain: {{error}}",
+                })}
+              </p>
+            )}
           </div>
 
           {/* Model — a selector when the endpoint lists its models, with the

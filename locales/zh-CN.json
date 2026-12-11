@@ -163,6 +163,8 @@
       "endpoint": "API 端点",
       "endpointAria": "API 端点",
       "endpointHint": "OpenAI 兼容端点。适用于 OpenAI、Azure、本地模型（Ollama）等。",
+      "allowLocal": "允许本地网络端点",
+      "allowLocalHint": "本地模型（如 Ollama，127.0.0.1 / 局域网）需要开启。默认关闭以防止 SSRF。",
       "apiKey": "API 密钥",
       "apiKeyAria": "API 密钥",
       "showKey": "显示 API 密钥",
@@ -192,7 +194,10 @@
       "maxTokensAria": "最大 Token 数",
       "save": "保存 LLM 设置",
       "unavailable": "设置不可用",
-      "failLoad": "加载 LLM 设置失败：{{error}}"
+      "failLoad": "加载 LLM 设置失败：{{error}}",
+      "keySaveFailed": "无法将 API 密钥保存到系统钥匙串：{{error}}",
+      "keyStored": "API 密钥已存储在钥匙串中。",
+      "keyNotStored": "尚未存储 API 密钥。"
     },
     "credentials": {
       "title": "Git 凭据",
@@ -214,7 +219,10 @@
       "failLoad": "加载凭据失败：{{error}}",
       "failSave": "保存凭据失败：{{error}}",
       "failDelete": "删除凭据失败：{{error}}",
-      "allProjectsSuffix": " · 所有项目"
+      "allProjectsSuffix": " · 所有项目",
+      "storeKeychain": "已存储在钥匙串",
+      "storePlaintext": "存储在磁盘上（尚未迁移）",
+      "storeNone": "未存储"
     },
     "tray": {
       "intro": "选择状态栏图标右键菜单提供的内容。操作直接运行——主窗口保持隐藏。",
@@ -1877,7 +1885,11 @@
       "noDiff": "分支之间没有发现差异。",
       "notEnabled": "AI 未启用。请前往设置中配置 LLM。",
       "emptyResponse": "模型返回了空的评审内容。请重试，或换用会输出文本内容的模型。",
-      "noModels": "端点 {{endpoint}} 未返回任何模型，请检查基础 URL 与 API 密钥。"
+      "noModels": "端点 {{endpoint}} 未返回任何模型，请检查基础 URL 与 API 密钥。",
+      "confirmNetworkChangeTitle": "确认 LLM 网络变更",
+      "confirmNetworkChangeBoth": "这将允许应用访问本地网络上的 LLM 服务并更改 LLM 端点。已保存的 API 密钥（如有）将被保留，并用于新的端点：\n\n原端点：{{from}}\n新端点：{{to}}\n\n密钥不会被删除。取消将保留当前设置与已保存的密钥。\n\n是否继续？",
+      "confirmNetworkChangeLocal": "这将允许应用访问本地网络上的 LLM 服务，包括通过明文 HTTP 向本地地址发送已保存的 API 密钥（如有）。\n\n密钥会被保留。取消将保留当前设置。\n\n是否继续？",
+      "confirmNetworkChangeEndpoint": "这会更改 LLM 端点。已保存的 API 密钥（如有）将被保留，并用于新的端点。\n\n原端点：{{from}}\n新端点：{{to}}\n\n密钥不会被删除。取消将保留当前端点与已保存的密钥。\n\n是否继续？"
     },
     "hint": {
       "credentials": "请在设置中检查该远程仓库的凭据，或使用 SSH 密钥",
@@ -1927,6 +1939,42 @@
       "runBatchGitOperationTitle": "运行批量 Git 操作",
       "runBatchGitOperationDesc": "这会跨所有列出的项目写入仓库状态。继续之前请先确认确切的项目集合。",
       "runBatchGitOperationConfirm": "运行批量操作",
+      "discardFileTitle": "丢弃文件变更",
+      "discardFileDesc": "这会用已提交的版本永久覆盖工作树中所选文件。该文件未提交的变更将会丢失。",
+      "discardFileConfirm": "丢弃变更",
+      "switchBranchTitle": "切换分支",
+      "switchBranchDesc": "这会改变检出的分支并重写工作树。与目标分支冲突的未提交变更将会丢失。",
+      "switchBranchConfirm": "切换分支",
+      "stashPopTitle": "弹出贮藏",
+      "stashPopDesc": "这会将贮藏应用到工作树。发生冲突时该贮藏条目会被丢弃，其变更可能丢失。",
+      "stashPopConfirm": "弹出贮藏",
+      "removeRemoteTitle": "移除远程",
+      "removeRemoteDesc": "这会从本仓库永久移除所选远程及其跟踪配置。",
+      "removeRemoteConfirm": "移除远程",
+      "setRemoteUrlTitle": "更改远程地址",
+      "setRemoteUrlDesc": "这会改写本仓库的拉取与推送地址。错误的地址可能把你的提交发送到非预期的地方。",
+      "setRemoteUrlConfirm": "更改远程地址",
+      "resolveConflictTitle": "解决冲突",
+      "resolveConflictDesc": "这会用冲突的其中一方覆盖所选冲突文件并暂存它。另一方的内容将被丢弃。",
+      "resolveConflictConfirm": "解决冲突",
+      "checkoutCommitTitle": "检出提交",
+      "checkoutCommitDesc": "这会让 HEAD 分离在所选提交上，并把工作树重写为与之匹配的状态。",
+      "checkoutCommitConfirm": "检出提交",
+      "abortOperationTitle": "中止操作",
+      "abortOperationDesc": "这会放弃进行中的操作，并丢弃已经应用到工作树的工作。",
+      "abortOperationConfirm": "中止操作",
+      "continueOperationTitle": "继续操作",
+      "continueOperationDesc": "这会完成或跳过进行中的操作，用剩余变更重写工作树和暂存区。",
+      "continueOperationConfirm": "继续操作",
+      "bisectStartTitle": "开始二分查找",
+      "bisectStartDesc": "这会在查找首个坏提交的过程中检出一个个提交。你当前的检出会被留在后面。",
+      "bisectStartConfirm": "开始二分查找",
+      "bisectResetTitle": "重置二分查找",
+      "bisectResetDesc": "这会结束二分查找会话并执行硬重置，丢弃工作树中未提交的工作。",
+      "bisectResetConfirm": "重置二分查找",
+      "pruneWorktreesTitle": "清理工作树",
+      "pruneWorktreesDesc": "这会永久移除目录已不存在的工作树管理条目。",
+      "pruneWorktreesConfirm": "清理工作树",
       "unknownPolicy": "未为 '{{operation}}' 注册破坏性操作策略",
       "emptyImpact": "破坏性操作必须至少指定一个受影响的对象"
     },
@@ -1986,6 +2034,26 @@
       "reusedWorktree": "已复用工作树 {{path}}",
       "executionFailed": "执行失败：{{error}}。起始分支为 {{start_branch}}。",
       "taskExecutionFailed": "任务执行失败：{{error}}"
+    },
+    "startup": {
+      "securityProjectName": "安全",
+      "gitCredentialMigrationFailed": "Git 凭据迁移到钥匙串失败：{{error}}。凭据仍保留在磁盘上。",
+      "llmKeyMigrationFailed": "LLM API 密钥迁移到钥匙串失败：{{error}}。密钥仍保留在设置文件中。"
+    },
+    "archive": {
+      "overwriteTitle": "替换现有归档？",
+      "overwriteBody": "{{path}} 已存在归档文件。\n\n替换将永久覆盖该文件。"
+    },
+    "indexLock": {
+      "recovery": "Git Switcher 不会自动删除 {{path}}：其他 Git 客户端（IDE、终端或钩子）可能仍在使用此仓库，删除该锁可能损坏索引。请关闭所有打开此仓库的 Git 客户端，确认没有 Git 命令仍在运行，然后手动删除该文件。如果不确定，请先重启本应用和其他 Git 工具。"
+    },
+    "confirm": {
+      "deleteTitle": "永久删除？",
+      "deleteBody": "{{target}} 将被永久删除，此操作无法撤销。",
+      "replaceKeyTitle": "替换已保存的 API 密钥？",
+      "replaceKeyBody": "操作系统的钥匙串中已保存一个 LLM API 密钥。替换后，之前的密钥将被永久丢弃。",
+      "registerRootsTitle": "注册项目根目录？",
+      "registerRootsBody": "{{action}} 将被注册为项目根目录。这将允许 Git Switcher 在其中打开终端，并读写其中的文件。\n\n{{roots}}"
     }
   },
   "scriptPicker": {

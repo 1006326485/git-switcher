@@ -1266,6 +1266,7 @@ export default function App() {
                   onSuccess={toast.success}
                   onError={(msg: string) => toast.error(msg)}
                   onRefresh={() => { refreshProject(conflictResolvePath); }}
+                  onComplete={() => setConflictResolvePath(null)}
                 />
               </Suspense>
             </div>

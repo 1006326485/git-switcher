@@ -155,6 +155,7 @@ export const TerminalWindowApp = memo(function TerminalWindowApp() {
           onClose={hideWindow}
           headerDraggable
           hideHeader
+          standalone
         />
       </div>
     </div>

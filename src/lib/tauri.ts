@@ -120,11 +120,23 @@ export async function listProjects(): Promise<ProjectDetail[]> {
   return invoke("list_projects");
 }
 
-export async function importWorkspace(filePath: string, groupId: string): Promise<ProjectDetail[]> {
+/// P1 §9: the backend owns the workspace-file dialog; `filePath` is only a
+/// start-directory hint and `null` means "let the backend pick". A `null`
+/// result means the user cancelled the native dialog.
+export async function importWorkspace(
+  filePath: string | null,
+  groupId: string
+): Promise<ProjectDetail[] | null> {
   return invoke("import_workspace", { filePath, groupId });
 }
 
-export async function initGitProject(path: string, name: string, groupId: string): Promise<ProjectDetail> {
+/// P1 §9: the backend owns the folder dialog (the initialized directory is the
+/// one the user picks there). `path` is only a hint. `null` result = cancelled.
+export async function initGitProject(
+  path: string | null,
+  name: string,
+  groupId: string
+): Promise<ProjectDetail | null> {
   return invoke("init_git_project", { path, name, groupId });
 }
 
@@ -136,16 +148,49 @@ export async function importProjects(json: string, groupId: string): Promise<Pro
   return invoke("import_projects", { json, groupId });
 }
 
-export async function exportAllSettings(path: string): Promise<void> {
-  return invoke("export_all_settings", { path });
+/**
+ * GATE D2: the destination is chosen by a **backend-owned native dialog**. The
+ * renderer used to call the `fs` plugin's `writeTextFile` with its own path,
+ * which was an arbitrary-file-write primitive. Returns the path actually
+ * written, or `null` when the user cancelled.
+ */
+export async function exportProjectsFile(): Promise<string | null> {
+  return invoke("export_projects_file", {});
 }
 
-export async function importAllSettings(path: string): Promise<ImportResult> {
-  return invoke("import_all_settings", { path });
+/**
+ * GATE D2: the source is chosen by a **backend-owned native dialog**. Returns
+ * the file's JSON so the renderer can preview it before importing, or `null`
+ * when the user cancelled. The renderer never supplies a path, so this cannot
+ * read arbitrary files.
+ */
+export async function importProjectsFile(): Promise<string | null> {
+  return invoke("import_projects_file", {});
 }
 
-export async function scanDirectoryForRepos(path: string): Promise<string[]> {
-  return invoke("scan_directory_for_repos", { path });
+/**
+ * GATE D2: the destination is chosen by a **backend-owned native dialog**, never
+ * by the renderer. The parameter is deliberately absent so the type system
+ * prevents a caller from supplying a path. Returns the path the backend actually
+ * wrote, or `null` when the user cancelled.
+ */
+export async function exportAllSettings(): Promise<string | null> {
+  return invoke("export_all_settings", {});
+}
+
+/**
+ * GATE D2: the source is chosen by a **backend-owned native dialog**, never by
+ * the renderer — hence no parameter. Returns `null` when the user cancelled,
+ * which is not an error.
+ */
+export async function importAllSettings(): Promise<ImportResult | null> {
+  return invoke<ImportResult | null>("import_all_settings", {});
+}
+
+/// P1 §9: scanning is authorized by a backend-owned native folder dialog;
+/// `path` is only a hint. `null` result means the user cancelled.
+export async function scanDirectoryForRepos(path?: string | null): Promise<string[] | null> {
+  return invoke("scan_directory_for_repos", { path: path ?? null });
 }
 
 export async function bulkImportProjects(paths: string[], groupId: string): Promise<BulkImportResult> {
@@ -262,7 +307,16 @@ export async function gitStashDrop(path: string, index: number): Promise<void> {
   return invoke("git_stash_drop", { path, index });
 }
 
-export async function cancelGitOp(id: number): Promise<void> {
+/** Outcomes of a cancellation request, mirroring the Rust `CancelOutcome`. */
+export type CancelOutcome =
+  | "signalled"
+  | "already_signalled"
+  | "not_owner"
+  | "not_cancellable"
+  | "already_terminal"
+  | "not_found";
+
+export async function cancelGitOp(id: number): Promise<CancelOutcome> {
   return invoke("cancel_git_op", { id });
 }
 
@@ -297,6 +351,14 @@ export async function gitAbortMerge(path: string): Promise<string> {
 
 export async function gitAbortCherryPick(path: string): Promise<string> {
   return invoke("git_abort_cherry_pick", { path });
+}
+
+export async function gitMergeContinue(path: string): Promise<string> {
+  return invoke("git_merge_continue", { path });
+}
+
+export async function gitCherryPickContinue(path: string): Promise<string> {
+  return invoke("git_cherry_pick_continue", { path });
 }
 
 export async function gitCleanPreview(path: string, includeIgnored?: boolean): Promise<string[]> {
@@ -701,8 +763,23 @@ export async function pickPatchFile(): Promise<string | null> {
   });
 }
 
-export async function readTextFile(filePath: string): Promise<string> {
-  return invoke("read_file_text", { path: filePath });
+/**
+ * GATE D2: file access is scoped by the backend to a registered project root.
+ * `projectPath` must be a registered project and `file` must be a relative path
+ * inside it; the backend canonicalizes the root, refuses traversal, refuses
+ * symlinks (including a symlinked final component, via O_NOFOLLOW) and verifies
+ * the opened handle before any byte is written.
+ */
+export async function readRepoFileText(projectPath: string, file: string): Promise<string> {
+  return invoke("read_file_text", { projectPath, file });
+}
+
+export async function writeRepoFileText(
+  projectPath: string,
+  file: string,
+  content: string
+): Promise<void> {
+  return invoke("write_repo_file_text", { projectPath, file, content });
 }
 
 export async function updateSettingsPartial(patch: Partial<AppSettings>): Promise<AppSettings> {
@@ -717,7 +794,12 @@ export async function setLlmApiKey(key: string): Promise<void> {
   return invoke("set_llm_api_key", { key });
 }
 
-export async function getLlmApiKey(): Promise<string> {
+export interface LlmKeyStatus {
+  has_key: boolean;
+  key_in_keychain: boolean;
+}
+
+export async function getLlmApiKey(): Promise<LlmKeyStatus> {
   return invoke("get_llm_api_key");
 }
 
@@ -905,13 +987,17 @@ export async function getHookContent(path: string, name: string): Promise<string
 
 // ── Archive ─────────────────────────────────────────────────────────
 
+/**
+ * Export a repository archive. The destination is chosen by the backend's own
+ * native save dialog; the renderer cannot name a path. Resolves to the chosen
+ * path, or `null` when the user cancels the dialog.
+ */
 export async function createArchive(
   path: string,
   format: string,
-  outputPath: string,
   refName?: string
-): Promise<string> {
-  return invoke("create_archive", { path, format, outputPath, refName: refName ?? null });
+): Promise<string | null> {
+  return invoke("create_archive", { path, format, refName: refName ?? null });
 }
 
 // ── Reflog ─────────────────────────────────────────────────────────────
@@ -922,6 +1008,23 @@ export async function gitGetReflog(path: string, maxCount?: number): Promise<Ref
 
 export async function gitCheckoutCommit(path: string, hash: string): Promise<void> {
   return trackDestructiveOp("checkout", path, () => invoke("git_checkout_commit", { path, hash }));
+}
+
+export interface IndexLockDiagnostic {
+  /** "none" | "present" | "symlink" */
+  state: string;
+  lock_path: string;
+  age_secs: number | null;
+  /** Localized manual recovery instructions (close every Git client first). */
+  recovery: string;
+}
+
+/**
+ * Describe `.git/index.lock`. Read-only: Git Switcher never deletes a lock,
+ * because an external Git client may still hold it.
+ */
+export async function gitIndexLockStatus(path: string): Promise<IndexLockDiagnostic> {
+  return invoke("git_index_lock_status", { path });
 }
 
 // ── Drag & Drop ────────────────────────────────────────────────────────

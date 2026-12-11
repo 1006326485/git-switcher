@@ -20,6 +20,46 @@ pub enum AppError {
     #[error("LLM error: {0}")]
     Llm(String),
 
+    /// Another operation currently holds this repository's lock.
+    #[error("repository busy: {0}")]
+    Busy(String),
+
+    /// The user cancelled the operation (must not be reported as success).
+    #[error("operation cancelled")]
+    Cancelled,
+
+    /// The operation exceeded its deadline.
+    #[error("operation timed out")]
+    TimedOut,
+
+    /// A destructive operation was requested without a valid confirmation ticket.
+    #[error("confirmation required")]
+    ConfirmationRequired,
+
+    /// A git operation stopped on one or more conflicts (native state preserved).
+    #[error("conflicts: {0:?}")]
+    Conflict(Vec<String>),
+
+    /// A blocking task panicked. Kept distinct from ordinary application errors.
+    #[error("operation panicked: {0}")]
+    Panic(String),
+
+    /// An operation tried to start while this thread already owns the
+    /// repository lock (re-entrant / nested `OpManager::run`). Fail fast rather
+    /// than deadlock on the async lock.
+    #[error("nested operation: {0}")]
+    NestedOperation(String),
+
+    /// A repository mutator asserted lock ownership it does not have.
+    #[error("repository lock not held: {0}")]
+    LockNotHeld(String),
+
+    /// The affected-target list is empty, blank, or cannot be derived from
+    /// backend state. Fail closed: an unbounded blast radius must never be
+    /// authorised.
+    #[error("invalid operation targets: {0}")]
+    InvalidTargets(String),
+
     #[error("{0}")]
     Other(String),
 }
@@ -33,6 +73,15 @@ impl AppError {
             Self::Io(_) => "io",
             Self::Config(_) => "config",
             Self::Llm(_) => "llm",
+            Self::Busy(_) => "busy",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::ConfirmationRequired => "confirmation_required",
+            Self::Conflict(_) => "conflict",
+            Self::Panic(_) => "panicked",
+            Self::NestedOperation(_) => "nested_operation",
+            Self::LockNotHeld(_) => "lock_not_held",
+            Self::InvalidTargets(_) => "invalid_targets",
             Self::Other(_) => "other",
         }
     }
@@ -44,6 +93,15 @@ impl AppError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Self::NotFound(_) => Some("not_found"),
+            Self::Busy(_) => Some("busy"),
+            Self::Cancelled => Some("cancelled"),
+            Self::TimedOut => Some("timed_out"),
+            Self::ConfirmationRequired => Some("confirmation_required"),
+            Self::Conflict(_) => Some("conflict"),
+            Self::Panic(_) => Some("panicked"),
+            Self::NestedOperation(_) => Some("nested_operation"),
+            Self::LockNotHeld(_) => Some("lock_not_held"),
+            Self::InvalidTargets(_) => Some("invalid_targets"),
             _ => classify_message(&self.to_string()),
         }
     }
@@ -263,6 +321,45 @@ mod tests {
         let git_plain =
             serde_json::to_string(&AppError::Git("some opaque failure".to_string())).unwrap();
         assert!(git_plain.contains("\"code\":null"), "actual: {git_plain}");
+    }
+
+    #[test]
+    fn cancellation_serialises_distinguishably_from_every_other_failure() {
+        let cancelled = serde_json::to_string(&AppError::Cancelled).expect("serialisable");
+        assert_eq!(
+            cancelled, r#"{"type":"cancelled","message":"operation cancelled","code":"cancelled"}"#,
+            "actual: {cancelled}"
+        );
+        // The legacy shape other modules still produce must keep working, but it
+        // must NOT look like a real cancellation to the frontend.
+        let legacy = serde_json::to_string(&AppError::Other("Operation cancelled".to_string()))
+            .expect("serialisable");
+        assert!(legacy.contains("\"type\":\"other\""), "actual: {legacy}");
+        assert!(legacy.contains("\"code\":null"), "actual: {legacy}");
+        assert_ne!(legacy, cancelled);
+        // Timed out is its own type too.
+        let timed_out = serde_json::to_string(&AppError::TimedOut).expect("serialisable");
+        assert!(
+            timed_out.contains("\"type\":\"timed_out\""),
+            "actual: {timed_out}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_errors_carry_machine_codes() {
+        assert_eq!(
+            AppError::NestedOperation("x".into()).code(),
+            Some("nested_operation")
+        );
+        assert_eq!(
+            AppError::LockNotHeld("x".into()).code(),
+            Some("lock_not_held")
+        );
+        assert_eq!(
+            AppError::InvalidTargets("x".into()).code(),
+            Some("invalid_targets")
+        );
+        assert_eq!(AppError::Cancelled.code(), Some("cancelled"));
     }
 
     #[test]

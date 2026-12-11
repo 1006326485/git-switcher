@@ -79,6 +79,29 @@ describe("AiReviewDialog", () => {
     expect(screen.getByRole("button", { name: /Review$/ })).toBeEnabled();
   });
 
+  it("treats a declined delete confirmation as a no-op", async () => {
+    vi.mocked(api.listReviews).mockResolvedValue([review]);
+    vi.mocked(api.deleteReview).mockRejectedValue(new Error("operation cancelled"));
+
+    renderDialog();
+    await act(tick);
+    // Switch to the history tab, where stored reviews are listed.
+    fireEvent.click(screen.getByRole("tab", { name: "History" }));
+    await act(async () => {
+      await tick(50);
+    });
+
+    const deleteButtons = screen.getAllByTitle("Delete review");
+    await act(async () => {
+      fireEvent.click(deleteButtons[0]);
+      await tick(0);
+    });
+
+    // The row must survive a declined dialog and no error toast may fire.
+    expect(screen.getAllByTitle("Delete review")).toHaveLength(1);
+    expect(api.deleteReview).toHaveBeenCalledWith("review-1");
+  });
+
   it("explains a blank review instead of showing an empty area", async () => {
     // Rows saved before empty responses were rejected carry summary: "".
     vi.mocked(api.aiReviewStreaming).mockResolvedValue({ ...review, summary: "  \n " });

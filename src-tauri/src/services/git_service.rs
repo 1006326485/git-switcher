@@ -50,7 +50,41 @@ pub struct ProjectSummary {
     pub status: GitStatus,
 }
 
+/// Process-wide registry of degraded-mode plaintext secret files.
+///
+/// The `NamedTempFile` is retained (never `keep()`-ed) so that dropping an
+/// entry — on credential update, on credential delete, or at application exit —
+/// unlinks the plaintext file from disk.
+type SecretFileRegistry = HashMap<
+    String,
+    (
+        tempfile::NamedTempFile,
+        std::path::PathBuf,
+        std::time::Instant,
+    ),
+>;
+
 pub struct GitService;
+
+/// Read-only diagnostic for `<git-dir>/index.lock`.
+///
+/// P0-2: the application never removes, renames or truncates an `index.lock`.
+/// Git Switcher cannot prove that no external Git client (IDE, terminal, hook,
+/// `GIT_DIR=/repo/.git git ...`) is using the repository — such invocations are
+/// invisible to any process-name/argv scan — so automated deletion would race a
+/// live writer and can corrupt the index. Recovery is manual, and only after
+/// every Git client using the repository has been closed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IndexLockDiagnostic {
+    /// `"none"`, `"present"` or `"symlink"`.
+    pub state: &'static str,
+    /// Absolute path of the lock file git would use.
+    pub lock_path: String,
+    /// Age in seconds when the lock exists and its mtime is readable.
+    pub age_secs: Option<u64>,
+    /// Localized explanation of the manual recovery procedure.
+    pub recovery: String,
+}
 
 impl GitService {
     pub fn open_repo(path: &str) -> Result<Repository, AppError> {
@@ -90,16 +124,87 @@ impl GitService {
         Ok(conflicts)
     }
 
-    /// Reset the repo to HEAD and clean up merge/cherry-pick state.
-    fn abort_to_head(repo: &Repository) {
-        if let Ok(head) = repo.head() {
-            if let Some(oid) = head.target() {
-                if let Ok(obj) = repo.find_object(oid, Some(git2::ObjectType::Commit)) {
-                    let _ = repo.reset(&obj, git2::ResetType::Hard, None);
-                }
+    /// Record `ORIG_HEAD` so a fast-forward or history rewrite stays recoverable
+    /// with `git reset --hard ORIG_HEAD` even if the reflog has been expired.
+    fn write_orig_head(repo: &Repository, oid: git2::Oid) {
+        let _ = std::fs::write(repo.path().join("ORIG_HEAD"), format!("{}\n", oid));
+    }
+
+    /// Read every OID recorded in `MERGE_HEAD` (an octopus merge records more
+    /// than one). Returns an empty vector when no merge is in progress.
+    fn read_merge_heads(repo: &Repository) -> Vec<git2::Oid> {
+        let text = match std::fs::read_to_string(repo.path().join("MERGE_HEAD")) {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| git2::Oid::from_str(l).ok())
+            .collect()
+    }
+
+    /// Refuse an operation whose target tree would overwrite a file that exists
+    /// in the working tree but is **not** tracked by the index.
+    ///
+    /// Real `git merge` refuses with *"The following untracked working tree
+    /// files would be overwritten by merge"*. A force checkout would instead
+    /// silently destroy the user's file, so we fail before touching anything.
+    /// Tracked-but-modified files are covered by [`Self::ensure_worktree_clean`].
+    fn ensure_no_untracked_overwrites(
+        repo: &Repository,
+        from_tree: &git2::Tree,
+        to_tree: &git2::Tree,
+    ) -> Result<(), AppError> {
+        let mut opts = DiffOptions::new();
+        opts.include_typechange(true);
+        let diff = repo
+            .diff_tree_to_tree(Some(from_tree), Some(to_tree), Some(&mut opts))
+            .map_err(|e| AppError::Git(format!("Failed to diff trees: {}", e)))?;
+
+        let index = repo
+            .index()
+            .map_err(|e| AppError::Git(format!("Failed to read index: {}", e)))?;
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| AppError::Git("Repository has no working directory".to_string()))?
+            .to_path_buf();
+
+        let mut blocked: Vec<String> = Vec::new();
+        for delta in diff.deltas() {
+            // Only paths that exist in the *target* tree can clobber a file.
+            let status = delta.status();
+            if !matches!(
+                status,
+                git2::Delta::Added | git2::Delta::Modified | git2::Delta::Typechange
+            ) {
+                continue;
+            }
+            let path = match delta.new_file().path() {
+                Some(p) => p,
+                None => continue,
+            };
+            if index.get_path(path, 0).is_some() {
+                // Tracked: ensure_worktree_clean already guards it.
+                continue;
+            }
+            if workdir.join(path).symlink_metadata().is_ok() {
+                blocked.push(path.to_string_lossy().to_string());
             }
         }
-        let _ = repo.cleanup_state();
+
+        blocked.sort();
+        blocked.dedup();
+
+        if blocked.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::Git(format!(
+                "The following untracked working tree files would be overwritten — \
+                 move, commit or delete them first: {}",
+                blocked.join(", ")
+            )))
+        }
     }
 
     pub fn is_git_repo(path: &str) -> bool {
@@ -976,6 +1081,13 @@ impl GitService {
         let mut index = repo
             .index()
             .map_err(|e| AppError::Git(format!("Failed to get index: {}", e)))?;
+        if index.has_conflicts() {
+            return Err(AppError::Git(
+                "Cannot commit — the index still has unresolved conflicts. Resolve and stage \
+                 every conflicted file first."
+                    .to_string(),
+            ));
+        }
         let tree_id = index
             .write_tree()
             .map_err(|e| AppError::Git(format!("Failed to write tree: {}", e)))?;
@@ -991,7 +1103,25 @@ impl GitService {
             .and_then(|h| h.target())
             .and_then(|oid| repo.find_commit(oid).ok());
 
-        let parents: Vec<&git2::Commit> = parent_commit.iter().collect();
+        // A merge in progress records its second (and, for an octopus merge,
+        // every additional) parent in MERGE_HEAD. Building the commit from HEAD
+        // alone silently loses the merge parent and leaves MERGE_HEAD on disk,
+        // which permanently wedges the repository in `Merge` state so every
+        // `ensure_clean_state`-guarded mutator refuses to run.
+        let merge_head_oids = Self::read_merge_heads(&repo);
+        let mut extra_parents: Vec<git2::Commit> = Vec::new();
+        for oid in &merge_head_oids {
+            if parent_commit.as_ref().map(|p| p.id()) == Some(*oid) {
+                continue;
+            }
+            let c = repo.find_commit(*oid).map_err(|e| {
+                AppError::Git(format!("MERGE_HEAD commit {} not found: {}", oid, e))
+            })?;
+            extra_parents.push(c);
+        }
+
+        let mut parents: Vec<&git2::Commit> = parent_commit.iter().collect();
+        parents.extend(extra_parents.iter());
 
         let commit_oid = repo
             .commit(
@@ -1003,6 +1133,14 @@ impl GitService {
                 &parents,
             )
             .map_err(|e| AppError::Git(format!("Failed to commit: {}", e)))?;
+
+        // The merge is now recorded in history — drop MERGE_HEAD / MERGE_MSG /
+        // MERGE_MODE so `repo.state()` returns to Clean again.
+        if !merge_head_oids.is_empty() {
+            if let Err(e) = repo.cleanup_state() {
+                log::warn!("commit: cleanup_state failed: {}", e);
+            }
+        }
 
         Ok(commit_oid.to_string())
     }
@@ -1200,8 +1338,11 @@ impl GitService {
         None
     }
 
-    /// Lazily write a private GIT_ASKPASS helper script once. The script reads the
-    /// credential from env vars so the secret never lands in the script file.
+    /// Lazily write a private GIT_ASKPASS helper script once. The username comes
+    /// from the environment (not secret). The password is resolved from the OS
+    /// Keychain via the `security` helper (using the non-secret credential id),
+    /// or from a private temp file in degraded mode. The secret itself is never
+    /// placed in the child process environment.
     fn askpass_script() -> Option<&'static std::path::Path> {
         static SCRIPT: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
         SCRIPT
@@ -1213,7 +1354,20 @@ impl GitService {
                     .tempfile()
                     .ok()?;
                 file.write_all(
-                    b"#!/bin/sh\ncase \"$1\" in\n  *[Uu]sername*) printf '%s' \"$GIT_CREDS_USERNAME\" ;;\n  *) printf '%s' \"$GIT_CREDS_SECRET\" ;;\nesac\n",
+                    br#"#!/bin/sh
+case "$1" in
+  *[Uu]sername*)
+    printf '%s' "$GIT_CREDS_USERNAME"
+    ;;
+  *)
+    if [ -n "$GIT_CREDS_SECRET_FILE" ] && [ -f "$GIT_CREDS_SECRET_FILE" ]; then
+      cat "$GIT_CREDS_SECRET_FILE"
+    else
+      exec security find-generic-password -s git-switcher -a "$GIT_CREDS_ID" -w 2>/dev/null
+    fi
+    ;;
+esac
+"#,
                 )
                 .ok()?;
                 file.flush().ok()?;
@@ -1231,27 +1385,234 @@ impl GitService {
             .as_deref()
     }
 
+    /// Degraded-mode helper: write a secret to a private (0600) temp file so the
+    /// askpass script can read it without it ever entering the environment.
+    ///
+    /// Ownership is retained: the `NamedTempFile` is stored in a process-wide
+    /// registry, so the file is removed when the registry entry is purged
+    /// (credential update/delete) or when `cleanup_secret_files` runs at
+    /// application exit. It is never handed off with `keep()`, which previously
+    /// leaked the plaintext secret onto disk for the lifetime of the machine.
+    ///
+    /// The cache is keyed by credential id and additionally bounded by age: a
+    /// cached entry older than `SECRET_FILE_MAX_AGE` is rewritten from the
+    /// current secret so a rotated token cannot keep authenticating with a stale
+    /// value. Callers must also purge explicitly on update/delete.
+    fn secret_file(id: &str, secret: &str) -> Option<std::path::PathBuf> {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        const SECRET_FILE_MAX_AGE: Duration = Duration::from_secs(600);
+
+        let files = Self::secret_file_registry();
+        let mut guard = files.lock().unwrap_or_else(|p| p.into_inner());
+
+        if let Some((_, cached_path, created)) = guard.get(id) {
+            // Only reuse a cache entry that still exists on disk and is fresh.
+            // A missing file means a previous cleanup removed it; a stale file
+            // means the secret may have been rotated.
+            if created.elapsed() < SECRET_FILE_MAX_AGE && cached_path.is_file() {
+                return Some(cached_path.clone());
+            }
+        }
+
+        let mut file = tempfile::Builder::new()
+            .prefix("gs-secret-")
+            .tempfile()
+            .ok()?;
+        file.write_all(secret.as_bytes()).ok()?;
+        file.flush().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .ok()?;
+        }
+        let path = file.path().to_path_buf();
+        // Replacing the entry drops the previous `NamedTempFile`, which unlinks
+        // the old plaintext file.
+        guard.insert(id.to_string(), (file, path.clone(), Instant::now()));
+        Some(path)
+    }
+
+    /// Process-wide registry of plaintext secret files. The `NamedTempFile` is
+    /// retained so dropping an entry deletes the file on disk.
+    fn secret_file_registry() -> &'static std::sync::Mutex<SecretFileRegistry> {
+        static FILES: OnceLock<std::sync::Mutex<SecretFileRegistry>> = OnceLock::new();
+        FILES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+
+    /// Drop the cached plaintext secret file for one credential id.
+    ///
+    /// Must be called whenever a credential is created, updated or deleted so a
+    /// rotated or removed secret can never be served from a stale temp file.
+    pub fn purge_secret_file(id: &str) {
+        let files = Self::secret_file_registry();
+        let mut guard = files.lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(id);
+    }
+
+    /// Remove every cached plaintext secret file. Called on application exit.
+    pub fn cleanup_secret_files() {
+        let files = Self::secret_file_registry();
+        let mut guard = files.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear();
+    }
+
     /// Build a git Command with env vars that prevent interactive prompts from hanging.
     fn git_cmd(path: &str) -> std::process::Command {
         let mut cmd = std::process::Command::new("git");
         cmd.current_dir(path)
             // Prevent SSH / HTTPS credential prompts from hanging forever
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Never let a non-interactive git invocation try to open an editor.
+            // Without these, `git rebase --continue` / `git commit` fail with
+            // "error: Terminal is dumb, but EDITOR unset".
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
+            .env("GIT_PAGER", "cat")
             // Prevent SSH from waiting for host key confirmation
             .env(
                 "GIT_SSH_COMMAND",
                 "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new",
             );
+        // Put git and everything it spawns (ssh, credential helpers, hooks) in
+        // its own process group so a timeout/cancel can reap the whole tree
+        // instead of orphaning grandchildren that still hold `index.lock`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         // If a credential is stored for this repo's remote, supply it non-interactively
         // via GIT_ASKPASS (works with GIT_TERMINAL_PROMPT=0). SSH keeps BatchMode above.
         if let Some(cred) = Self::lookup_credential_for_repo(path) {
             if let Some(script) = Self::askpass_script() {
                 cmd.env("GIT_ASKPASS", script);
+                // Username is not sensitive and is passed via env.
                 cmd.env("GIT_CREDS_USERNAME", &cred.username);
-                cmd.env("GIT_CREDS_SECRET", &cred.secret);
+                if cred.secret_store == "keychain" || cred.secret.is_empty() {
+                    // Secret is resolved from the Keychain by the askpass script
+                    // via the non-secret id.
+                    cmd.env("GIT_CREDS_ID", &cred.id);
+                } else if let Some(secret_path) = Self::secret_file(&cred.id, &cred.secret) {
+                    // Degraded mode (Keychain unavailable): secret in a private file.
+                    cmd.env("GIT_CREDS_SECRET_FILE", secret_path);
+                }
             }
         }
         cmd
+    }
+
+    /// SIGKILL an entire process group.
+    ///
+    /// Killing only the direct `git` child leaves its grandchildren (ssh,
+    /// credential helpers, hooks, and anything a hook shells out to) orphaned
+    /// and still holding repository locks. `git_cmd` spawns git in its own
+    /// process group, so the negative pid addresses that whole group.
+    #[cfg(unix)]
+    fn kill_process_group(pgid: u32) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // SAFETY: `kill(2)` takes plain integers, has no preconditions beyond a
+        // valid pid, and libc is always linked on unix targets. The negative pid
+        // addresses the process group created by `CommandExt::process_group(0)`.
+        unsafe {
+            let _ = kill(-(pgid as i32), SIGKILL);
+        }
+    }
+
+    /// Kill the git child **and** every process it spawned.
+    ///
+    /// Deliberately removes nothing from the repository: native markers
+    /// (MERGE_HEAD / CHERRY_PICK_HEAD / rebase-merge) and `index.lock` are left
+    /// exactly as they are so the user can still recover with
+    /// `git merge --abort` / `git rebase --abort` / `git cherry-pick --abort`.
+    fn kill_child_tree(child: &mut std::process::Child) {
+        #[cfg(unix)]
+        {
+            Self::kill_process_group(child.id());
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Advice appended when a git process was killed mid-flight.
+    ///
+    /// We never clean up repository state ourselves, so any native marker git
+    /// already wrote is still on disk and recoverable.
+    fn recovery_note(path: &str) -> String {
+        let mut note = String::from(
+            " The repository was left exactly as git had it — recover with `git merge --abort`, \
+             `git rebase --abort`, `git cherry-pick --abort` or `git revert --abort` as \
+             appropriate.",
+        );
+        if let Some(lock) = Self::index_lock_note(path) {
+            note.push_str(&lock);
+        }
+        note
+    }
+
+    /// Describe an `index.lock` that is blocking this repository, if present.
+    ///
+    /// Purely informational — it never deletes anything.
+    fn index_lock_note(path: &str) -> Option<String> {
+        let repo = Self::open_repo(path).ok()?;
+        let lock = repo.path().join("index.lock");
+        let meta = std::fs::metadata(&lock).ok()?;
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .unwrap_or_default();
+        Some(format!(
+            " Note: '{}' exists (age {:?}) — another git process may be running. Never remove it \
+             blindly: finish or abort that operation first.",
+            lock.display(),
+            age
+        ))
+    }
+
+    /// Describe `index.lock` for this repository without touching anything.
+    pub fn index_lock_status(path: &str) -> Result<IndexLockDiagnostic, AppError> {
+        let repo = Self::open_repo(path)?;
+        let lock = repo.path().join("index.lock");
+        let lock_path = lock.to_string_lossy().to_string();
+        let recovery = crate::i18n::tl(
+            "backend.indexLock.recovery",
+            &[("path", lock_path.as_str())],
+        );
+        let meta = match std::fs::symlink_metadata(&lock) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(IndexLockDiagnostic {
+                    state: "none",
+                    lock_path,
+                    age_secs: None,
+                    recovery,
+                });
+            }
+            Err(e) => return Err(AppError::Io(e)),
+        };
+        let age_secs = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map(|age| age.as_secs());
+        let state = if meta.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "present"
+        };
+        Ok(IndexLockDiagnostic {
+            state,
+            lock_path,
+            age_secs,
+            recovery,
+        })
     }
 
     /// Run a Command with a timeout (seconds). Kills the process if it doesn't finish.
@@ -1295,36 +1656,42 @@ impl GitService {
 
         // Poll with short interval — pipe reads are on separate threads so no deadlock
         let status = loop {
-            // Check cancellation flag
-            if let Some(ref flag) = cancel_flag {
-                if !flag.load(Ordering::SeqCst) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(AppError::Other("Operation cancelled".to_string()));
-                }
-            }
-
+            // Completion wins over cancellation: a cancel that raced the child's
+            // exit must not be reported as a cancellation, otherwise the caller
+            // emits a cancellation event for work that actually succeeded.
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
+                    if let Some(ref flag) = cancel_flag {
+                        if !flag.load(Ordering::SeqCst) {
+                            Self::kill_child_tree(&mut child);
+                            return Err(AppError::Cancelled);
+                        }
+                    }
                     if start.elapsed() > timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        Self::kill_child_tree(&mut child);
                         return Err(AppError::git_with_context(
                             op,
                             path,
-                            format!("timed out after {}s", timeout_secs),
+                            format!(
+                                "timed out after {}s.{}",
+                                timeout_secs,
+                                Self::recovery_note(path)
+                            ),
                         ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    Self::kill_child_tree(&mut child);
                     return Err(AppError::git_with_context(
                         op,
                         path,
-                        format!("failed while waiting for git: {}", e),
+                        format!(
+                            "failed while waiting for git: {}.{}",
+                            e,
+                            Self::recovery_note(path)
+                        ),
                     ));
                 }
             }
@@ -1358,7 +1725,12 @@ impl GitService {
             } else {
                 err
             };
-            Err(AppError::git_with_context(op, path, detail))
+            let lock_note = Self::index_lock_note(path).unwrap_or_default();
+            Err(AppError::git_with_context(
+                op,
+                path,
+                format!("{}{}", detail, lock_note),
+            ))
         }
     }
 
@@ -1408,12 +1780,56 @@ impl GitService {
         Ok(())
     }
 
-    pub fn delete_branch(path: &str, name: &str) -> Result<(), AppError> {
+    /// Delete a local branch. Refuses to delete a branch whose tip is not
+    /// reachable from HEAD (i.e. has commits not merged elsewhere) unless
+    /// `force` is explicitly set — matching `git branch -d` vs `-D` semantics
+    /// instead of always behaving like `-D`.
+    pub fn delete_branch(path: &str, name: &str, force: bool) -> Result<(), AppError> {
         let repo = Self::open_repo(path)?;
+
+        let head_oid = repo.head().ok().and_then(|h| h.target());
 
         let mut branch = repo
             .find_branch(name, BranchType::Local)
             .map_err(|e| AppError::Git(format!("Branch '{}' not found: {}", name, e)))?;
+
+        // Fail closed: when HEAD cannot be resolved (unborn/orphan HEAD) or the
+        // branch has no target, we cannot *prove* the branch is merged, so we
+        // must not delete it by default. Real git refuses with "the branch 'main'
+        // is not fully merged". Only an explicit `force` may destroy those commits.
+        let is_merged = match (head_oid, branch.get().target()) {
+            (Some(head), Some(tip)) => {
+                tip == head || repo.graph_descendant_of(head, tip).unwrap_or(false)
+            }
+            (None, Some(_)) => {
+                if !force {
+                    return Err(AppError::Git(format!(
+                        "HEAD cannot be resolved (unborn or orphan HEAD), so it is impossible to \
+                         prove that branch '{}' is fully merged — deleting it would lose commits. \
+                         Re-run with force to delete it anyway.",
+                        name
+                    )));
+                }
+                false
+            }
+            (_, None) => {
+                if !force {
+                    return Err(AppError::Git(format!(
+                        "Branch '{}' has no tip commit, so its merge status is unknown — \
+                         re-run with force to delete it anyway.",
+                        name
+                    )));
+                }
+                false
+            }
+        };
+
+        if !is_merged && !force {
+            return Err(AppError::Git(format!(
+                "Branch '{}' is not fully merged into HEAD; deleting it would lose commits. Re-run with force to delete it anyway.",
+                name
+            )));
+        }
 
         branch
             .delete()
@@ -1424,6 +1840,8 @@ impl GitService {
 
     pub fn merge_branch(path: &str, branch_name: &str) -> Result<MergeResult, AppError> {
         let repo = Self::open_repo(path)?;
+        Self::ensure_clean_state(&repo)?;
+        Self::ensure_worktree_clean(&repo)?;
 
         let (object, _) = repo
             .revparse_ext(branch_name)
@@ -1447,31 +1865,78 @@ impl GitService {
         }
 
         if merge_analysis.is_fast_forward() {
-            // Fast-forward merge
+            // Fast-forward merge.
+            //
+            // SAFETY: `CheckoutBuilder::force()` must never be used here — it
+            // silently overwrites *untracked* user files, where real git refuses
+            // with "The following untracked working tree files would be
+            // overwritten by merge". We refuse up front, then use safe
+            // checkout semantics.
             let head = repo
                 .head()
                 .map_err(|e| AppError::Git(format!("Failed to get HEAD: {}", e)))?;
 
-            let target_branch = head
-                .shorthand()
-                .ok_or_else(|| AppError::Git("HEAD reference has no short name".to_string()))?;
+            // A detached HEAD must never be turned into a branch literally named
+            // "HEAD" (`head.shorthand()` is "HEAD" when detached).
+            if !head.is_branch() {
+                return Err(AppError::Git(
+                    "HEAD is detached — refusing to fast-forward because there is no local \
+                     branch to advance. Check out a branch first."
+                        .to_string(),
+                ));
+            }
+            let head_ref_name = head
+                .name()
+                .ok_or_else(|| AppError::Git("HEAD reference has no name".to_string()))?
+                .to_string();
+            if !head_ref_name.starts_with("refs/heads/") {
+                return Err(AppError::Git(format!(
+                    "Refusing to fast-forward: HEAD resolves to '{}', which is not a local branch.",
+                    head_ref_name
+                )));
+            }
+            let short_name = head.shorthand().unwrap_or(&head_ref_name).to_string();
+            let old_head = head
+                .target()
+                .ok_or_else(|| AppError::Git("HEAD has no target commit".to_string()))?;
             let merge_target = object.id();
-            repo.reference(
-                &format!("refs/heads/{}", target_branch),
-                merge_target,
-                true,
-                "merge (fast-forward)",
-            )
-            .map_err(|e| AppError::Git(format!("Failed to update reference: {}", e)))?;
+            drop(head);
 
-            repo.checkout_head(Some(&mut CheckoutBuilder::new().force()))
-                .map_err(|e| AppError::Git(format!("Failed to checkout: {}", e)))?;
+            let from_tree = repo
+                .find_commit(old_head)
+                .and_then(|c| c.tree())
+                .map_err(|e| AppError::Git(format!("Failed to read HEAD tree: {}", e)))?;
+            let to_tree = repo
+                .find_commit(merge_target)
+                .and_then(|c| c.tree())
+                .map_err(|e| AppError::Git(format!("Failed to read target tree: {}", e)))?;
+            // Refuse before touching any ref when a user's untracked file would
+            // be clobbered by the incoming tree.
+            Self::ensure_no_untracked_overwrites(&repo, &from_tree, &to_tree)?;
+
+            // Recoverability: `git reset --hard ORIG_HEAD` must undo this.
+            Self::write_orig_head(&repo, old_head);
+
+            let mut reference = repo
+                .reference(&head_ref_name, merge_target, true, "merge (fast-forward)")
+                .map_err(|e| AppError::Git(format!("Failed to update reference: {}", e)))?;
+
+            if let Err(e) = repo.checkout_head(Some(&mut CheckoutBuilder::new().safe())) {
+                // Never leave a branch ref that disagrees with the working tree.
+                if let Err(rb) = reference.set_target(old_head, "merge (fast-forward): rollback") {
+                    log::warn!("fast-forward rollback failed: {}", rb);
+                }
+                return Err(AppError::Git(format!(
+                    "Failed to check out fast-forwarded tree: {}",
+                    e
+                )));
+            }
 
             return Ok(MergeResult {
                 success: true,
                 message: format!(
                     "Fast-forward merged '{}' into '{}'",
-                    branch_name, target_branch
+                    branch_name, short_name
                 ),
                 conflicts: vec![],
             });
@@ -1487,10 +1952,17 @@ impl GitService {
             .map_err(|e| AppError::Git(format!("Failed to get index: {}", e)))?;
         if index.has_conflicts() {
             let conflicts = Self::collect_conflicts(&mut index)?;
-            Self::abort_to_head(&repo);
+            Self::write_merge_state(
+                &repo,
+                object.id(),
+                &format!("Merge branch '{}'", branch_name),
+            );
             return Ok(MergeResult {
                 success: false,
-                message: format!("Merge has {} conflict(s)", conflicts.len()),
+                message: format!(
+                    "Merge has {} conflict(s) — resolve them, then commit to finish or abort.",
+                    conflicts.len()
+                ),
                 conflicts,
             });
         }
@@ -1530,13 +2002,16 @@ impl GitService {
         })();
 
         if commit_result.is_err() {
-            Self::abort_to_head(&repo);
+            // Never hard-reset the user's work. libgit2 already wrote
+            // MERGE_HEAD/MERGE_MSG/ORIG_HEAD, so leave the native merge state
+            // intact: the user can finish it (`git commit`) or `git merge --abort`.
+            return Err(commit_result
+                .err()
+                .unwrap_or_else(|| AppError::Git("Merge commit failed".to_string())));
         }
         if let Err(e) = repo.cleanup_state() {
             log::warn!("cleanup_state failed: {}", e);
         }
-
-        commit_result?;
 
         Ok(MergeResult {
             success: true,
@@ -1559,6 +2034,8 @@ impl GitService {
 
     fn merge_no_ff(path: &str, branch_name: &str) -> Result<MergeResult, AppError> {
         let repo = Self::open_repo(path)?;
+        Self::ensure_clean_state(&repo)?;
+        Self::ensure_worktree_clean(&repo)?;
 
         let (object, _) = repo
             .revparse_ext(branch_name)
@@ -1589,10 +2066,17 @@ impl GitService {
             .map_err(|e| AppError::Git(format!("Failed to get index: {}", e)))?;
         if index.has_conflicts() {
             let conflicts = Self::collect_conflicts(&mut index)?;
-            Self::abort_to_head(&repo);
+            Self::write_merge_state(
+                &repo,
+                object.id(),
+                &format!("Merge branch '{}'", branch_name),
+            );
             return Ok(MergeResult {
                 success: false,
-                message: format!("Merge has {} conflict(s)", conflicts.len()),
+                message: format!(
+                    "Merge has {} conflict(s) — resolve them, then commit to finish or abort.",
+                    conflicts.len()
+                ),
                 conflicts,
             });
         }
@@ -1631,13 +2115,15 @@ impl GitService {
         })();
 
         if commit_result.is_err() {
-            Self::abort_to_head(&repo);
+            // Never hard-reset the user's work: keep the native merge state so
+            // `git commit` or `git merge --abort` can still recover it.
+            return Err(commit_result
+                .err()
+                .unwrap_or_else(|| AppError::Git("Merge commit failed".to_string())));
         }
         if let Err(e) = repo.cleanup_state() {
             log::warn!("cleanup_state failed: {}", e);
         }
-
-        commit_result?;
 
         Ok(MergeResult {
             success: true,
@@ -1648,6 +2134,8 @@ impl GitService {
 
     fn merge_squash(path: &str, branch_name: &str) -> Result<MergeResult, AppError> {
         let repo = Self::open_repo(path)?;
+        Self::ensure_clean_state(&repo)?;
+        Self::ensure_worktree_clean(&repo)?;
 
         let (object, _) = repo
             .revparse_ext(branch_name)
@@ -1678,10 +2166,21 @@ impl GitService {
             .map_err(|e| AppError::Git(format!("Failed to get index: {}", e)))?;
         if index.has_conflicts() {
             let conflicts = Self::collect_conflicts(&mut index)?;
-            Self::abort_to_head(&repo);
+            // A squash merge must NEVER leave a native MERGE state behind:
+            // libgit2's `repo.merge()` already wrote MERGE_HEAD/MERGE_MSG/
+            // MERGE_MODE/ORIG_HEAD, and resolving + committing would then
+            // produce a two-parent merge commit instead of a squash.
+            // `cleanup_state()` removes the markers but keeps the conflicted
+            // index and the worktree conflict markers untouched.
+            if let Err(e) = repo.cleanup_state() {
+                log::warn!("squash merge: cleanup_state failed: {}", e);
+            }
             return Ok(MergeResult {
                 success: false,
-                message: format!("Squash merge has {} conflict(s)", conflicts.len()),
+                message: format!(
+                    "Squash merge has {} conflict(s) — resolve them, then stage and commit.",
+                    conflicts.len()
+                ),
                 conflicts,
             });
         }
@@ -1709,98 +2208,116 @@ impl GitService {
         })
     }
 
-    // ── Cherry-pick (libgit2) ───────────────────────────────────────────
+    // ── Cherry-pick (system git CLI) ────────────────────────────────────
+    //
+    // libgit2's `Repository::cherrypick_commit` cannot be used here. It returns
+    // an *in-memory* index only — `git_cherrypick_commit` in
+    // libgit2/src/libgit2/cherrypick.c:117-166 ends at
+    // `git_merge_trees(out, repo, parent_tree, our_tree, cherrypick_tree, …)`
+    // and never checks anything out, never writes the repository index and
+    // never creates `CHERRY_PICK_HEAD`. Discarding that index and re-reading
+    // `repo.index()` therefore produced an empty commit plus a false
+    // `success: true`, and left `--continue` / `--abort` with nothing to work on.
+    //
+    // The system git CLI applies the change to the worktree *and* the index,
+    // writes native `CHERRY_PICK_HEAD` / sequencer state on conflict, and
+    // supports `--continue` / `--abort`.
+
+    /// True when git left recoverable cherry-pick state on disk.
+    fn cherry_pick_in_progress(path: &str) -> bool {
+        let git_dir = match Self::open_repo(path) {
+            Ok(repo) => repo.path().to_path_buf(),
+            Err(_) => return false,
+        };
+        git_dir.join("CHERRY_PICK_HEAD").exists() || git_dir.join("sequencer").exists()
+    }
+
+    /// Map a failed `git cherry-pick` run into an honest result.
+    ///
+    /// When git left native state behind we return `success: false` together
+    /// with the conflicted paths so the user can continue or abort. When it did
+    /// not (e.g. a bad revision or a missing git binary) we propagate the error
+    /// instead of reporting a fake partial success.
+    fn cherry_pick_failure(
+        path: &str,
+        error: AppError,
+        label: &str,
+    ) -> Result<MergeResult, AppError> {
+        if !Self::cherry_pick_in_progress(path) {
+            return Err(error);
+        }
+        // Propagate inspection failures rather than reporting "no conflicts".
+        let conflicts = Self::collect_unmerged_files(path)?;
+        Ok(MergeResult {
+            success: false,
+            message: if conflicts.is_empty() {
+                format!(
+                    "{} stopped without conflicts (the cherry-pick is now empty or needs \
+                     attention) — continue, skip or abort the cherry-pick.",
+                    label
+                )
+            } else {
+                format!(
+                    "{} stopped with {} conflict(s) — resolve them, then continue or abort \
+                     the cherry-pick.",
+                    label,
+                    conflicts.len()
+                )
+            },
+            conflicts,
+        })
+    }
 
     pub fn cherry_pick(path: &str, commit_hash: &str) -> Result<MergeResult, AppError> {
         let repo = Self::open_repo(path)?;
+        Self::ensure_clean_state(&repo)?;
+        Self::ensure_worktree_clean(&repo)?;
 
         let oid = git2::Oid::from_str(commit_hash)
             .map_err(|e| AppError::Git(format!("Invalid commit hash '{}': {}", commit_hash, e)))?;
-        let commit = repo
-            .find_commit(oid)
+        repo.find_commit(oid)
             .map_err(|e| AppError::Git(format!("Commit '{}' not found: {}", commit_hash, e)))?;
 
-        let head = repo
-            .head()
-            .map_err(|e| AppError::Git(format!("Failed to get HEAD: {}", e)))?;
-        let head_commit = repo
-            .find_commit(
-                head.target()
-                    .ok_or(AppError::Git("No HEAD target".to_string()))?,
-            )
-            .map_err(|e| AppError::Git(format!("Failed to find HEAD commit: {}", e)))?;
+        let oid_s = oid.to_string();
+        let head_before = repo.head().ok().and_then(|h| h.target());
+        drop(repo);
 
-        repo.cherrypick_commit(&commit, &head_commit, 0, None)
-            .map_err(|e| AppError::Git(format!("Cherry-pick failed: {}", e)))?;
-
-        // Check for conflicts — leave conflict state for user to resolve or abort
-        let mut index = repo
-            .index()
-            .map_err(|e| AppError::Git(format!("Failed to get index: {}", e)))?;
-        if index.has_conflicts() {
-            let conflicts = Self::collect_conflicts(&mut index)?;
-            return Ok(MergeResult {
-                success: false,
-                message: format!("Cherry-pick has {} conflict(s)", conflicts.len()),
-                conflicts,
-            });
+        let args = ["cherry-pick", "--no-edit", oid_s.as_str()];
+        match Self::run_cli_no_editor(path, &args, 120, "git cherry-pick") {
+            Ok(_) => {
+                // Never report success unless HEAD really advanced.
+                let repo = Self::open_repo(path)?;
+                let head_after = repo.head().ok().and_then(|h| h.target());
+                if head_after == head_before {
+                    return Ok(MergeResult {
+                        success: false,
+                        message: format!(
+                            "Cherry-pick of {} did not create a commit (nothing was applied).",
+                            &commit_hash[..std::cmp::min(8, commit_hash.len())]
+                        ),
+                        conflicts: vec![],
+                    });
+                }
+                Ok(MergeResult {
+                    success: true,
+                    message: format!(
+                        "Cherry-picked commit {}",
+                        &commit_hash[..std::cmp::min(8, commit_hash.len())]
+                    ),
+                    conflicts: vec![],
+                })
+            }
+            Err(e) => Self::cherry_pick_failure(path, e, "Cherry-pick"),
         }
-
-        // Commit the cherry-pick — abort on any failure
-        let commit_result = (|| -> Result<(), AppError> {
-            let tree_id = index
-                .write_tree()
-                .map_err(|e| AppError::Git(format!("Failed to write tree: {}", e)))?;
-            let tree = repo
-                .find_tree(tree_id)
-                .map_err(|e| AppError::Git(format!("Failed to find tree: {}", e)))?;
-
-            let signature = Self::get_signature(&repo)?;
-
-            let head = repo
-                .head()
-                .map_err(|e| AppError::Git(format!("Failed to get HEAD: {}", e)))?;
-            let head_commit = repo
-                .find_commit(head.target().ok_or(AppError::Git("No HEAD".to_string()))?)
-                .map_err(|e| AppError::Git(format!("Failed to find HEAD commit: {}", e)))?;
-
-            repo.commit(
-                Some("HEAD"),
-                &signature,
-                &signature,
-                &format!("Cherry-pick {}", commit_hash),
-                &tree,
-                &[&head_commit],
-            )
-            .map_err(|e| AppError::Git(format!("Failed to commit cherry-pick: {}", e)))?;
-
-            Ok(())
-        })();
-
-        if commit_result.is_err() {
-            Self::abort_to_head(&repo);
-        }
-        if let Err(e) = repo.cleanup_state() {
-            log::warn!("cleanup_state failed: {}", e);
-        }
-
-        commit_result?;
-
-        Ok(MergeResult {
-            success: true,
-            message: format!(
-                "Cherry-picked commit {}",
-                &commit_hash[..std::cmp::min(8, commit_hash.len())]
-            ),
-            conflicts: vec![],
-        })
     }
 
     /// Cherry-pick a range of commits (from..to, exclusive of `from`).
     /// Walks from `to` backwards to `from`, then applies oldest-first.
-    /// Stops on the first conflict.
+    /// Stops on the first conflict, leaving native git state behind.
     pub fn cherry_pick_range(path: &str, from: &str, to: &str) -> Result<MergeResult, AppError> {
         let repo = Self::open_repo(path)?;
+        Self::ensure_clean_state(&repo)?;
+        Self::ensure_worktree_clean(&repo)?;
 
         let from_oid = git2::Oid::from_str(from)
             .map_err(|e| AppError::Git(format!("Invalid commit hash '{}': {}", from, e)))?;
@@ -1835,99 +2352,47 @@ impl GitService {
             });
         }
 
-        // Reverse so oldest commit is first (topological sort gives newest-first)
+        // Reverse so oldest commit is first (topological sort gives newest-first).
+        // Git applies a multi-argument cherry-pick strictly in the given order,
+        // so this preserves the original history ordering.
         commit_oids.reverse();
 
         let total = commit_oids.len();
+        let head_before = repo.head().ok().and_then(|h| h.target());
+        drop(repo);
 
-        // Cherry-pick each commit sequentially
+        let mut oid_args: Vec<String> = Vec::with_capacity(total + 2);
+        oid_args.push("cherry-pick".to_string());
+        oid_args.push("--no-edit".to_string());
         for oid in &commit_oids {
-            let commit = repo
-                .find_commit(*oid)
-                .map_err(|e| AppError::Git(format!("Failed to find commit {}: {}", oid, e)))?;
-
-            let head = repo
-                .head()
-                .map_err(|e| AppError::Git(format!("Failed to get HEAD: {}", e)))?;
-            let head_commit = repo
-                .find_commit(
-                    head.target()
-                        .ok_or(AppError::Git("No HEAD target".to_string()))?,
-                )
-                .map_err(|e| AppError::Git(format!("Failed to find HEAD commit: {}", e)))?;
-
-            repo.cherrypick_commit(&commit, &head_commit, 0, None)
-                .map_err(|e| AppError::Git(format!("Cherry-pick failed for {}: {}", oid, e)))?;
-
-            // Check for conflicts
-            let mut index = repo
-                .index()
-                .map_err(|e| AppError::Git(format!("Failed to get index: {}", e)))?;
-            if index.has_conflicts() {
-                let conflicts = Self::collect_conflicts(&mut index)?;
-                Self::abort_to_head(&repo);
-                let short = &oid.to_string()[..std::cmp::min(8, oid.to_string().len())];
-                return Ok(MergeResult {
-                    success: false,
-                    message: format!(
-                        "Cherry-pick range conflict at {}: {} conflict(s)",
-                        short,
-                        conflicts.len()
-                    ),
-                    conflicts,
-                });
-            }
-
-            // Commit the cherry-pick
-            let commit_result = (|| -> Result<(), AppError> {
-                let tree_id = index
-                    .write_tree()
-                    .map_err(|e| AppError::Git(format!("Failed to write tree: {}", e)))?;
-                let tree = repo
-                    .find_tree(tree_id)
-                    .map_err(|e| AppError::Git(format!("Failed to find tree: {}", e)))?;
-
-                let signature = Self::get_signature(&repo)?;
-
-                let head = repo
-                    .head()
-                    .map_err(|e| AppError::Git(format!("Failed to get HEAD: {}", e)))?;
-                let head_commit = repo
-                    .find_commit(head.target().ok_or(AppError::Git("No HEAD".to_string()))?)
-                    .map_err(|e| AppError::Git(format!("Failed to find HEAD commit: {}", e)))?;
-
-                let oid_s = oid.to_string();
-                let short = &oid_s[..std::cmp::min(8, oid_s.len())];
-                let msg = commit.message().unwrap_or("").lines().next().unwrap_or("");
-
-                repo.commit(
-                    Some("HEAD"),
-                    &signature,
-                    &signature,
-                    &format!("Cherry-pick {}: {}", short, msg),
-                    &tree,
-                    &[&head_commit],
-                )
-                .map_err(|e| AppError::Git(format!("Failed to commit cherry-pick: {}", e)))?;
-
-                Ok(())
-            })();
-
-            if commit_result.is_err() {
-                Self::abort_to_head(&repo);
-            }
-            if let Err(e) = repo.cleanup_state() {
-                log::warn!("cleanup_state failed: {}", e);
-            }
-
-            commit_result?;
+            oid_args.push(oid.to_string());
         }
+        let args: Vec<&str> = oid_args.iter().map(String::as_str).collect();
 
-        Ok(MergeResult {
-            success: true,
-            message: format!("Cherry-picked {} commit(s)", total),
-            conflicts: vec![],
-        })
+        match Self::run_cli_no_editor(path, &args, 300, "git cherry-pick") {
+            Ok(_) => {
+                let repo = Self::open_repo(path)?;
+                let head_after = repo.head().ok().and_then(|h| h.target());
+                if head_after == head_before {
+                    return Ok(MergeResult {
+                        success: false,
+                        message: format!(
+                            "Cherry-pick of {} commit(s) did not create any commit.",
+                            total
+                        ),
+                        conflicts: vec![],
+                    });
+                }
+                Ok(MergeResult {
+                    success: true,
+                    message: format!("Cherry-picked {} commit(s)", total),
+                    conflicts: vec![],
+                })
+            }
+            Err(e) => {
+                Self::cherry_pick_failure(path, e, &format!("Cherry-pick of {} commit(s)", total))
+            }
+        }
     }
 
     // ── Rebase (CLI) ────────────────────────────────────────────────────
@@ -1942,13 +2407,23 @@ impl GitService {
                 conflicts: vec![],
             }),
             Err(e) => {
-                let conflicts = Self::collect_unmerged_files(path).unwrap_or_default();
+                // Never fall back to `unwrap_or_default()`: a failed inspection
+                // (e.g. a stale `index.lock`) must not be mistaken for "no
+                // conflicts", which would trigger an unconditional
+                // `git rebase --abort` and discard a recoverable rebase.
+                let conflicts = Self::collect_unmerged_files(path)?;
                 if conflicts.is_empty() {
-                    // Failed without stopping at conflicts — nothing to resolve, so
-                    // clean up any half-started state instead of leaving it behind.
-                    let mut abort_cmd = Self::git_cmd(path);
-                    abort_cmd.args(["rebase", "--abort"]);
-                    let _ = Self::run_with_timeout(path, "git rebase --abort", abort_cmd, 30, None);
+                    if Self::rebase_in_progress(path) {
+                        return Ok(MergeResult {
+                            success: false,
+                            message: format!(
+                                "Rebase onto '{}' stopped without conflicts and is still in \
+                                 progress — continue, skip or abort it. ({})",
+                                onto_branch, e
+                            ),
+                            conflicts,
+                        });
+                    }
                     return Ok(MergeResult {
                         success: false,
                         message: format!("Rebase onto '{}' failed: {}", onto_branch, e),
@@ -1976,6 +2451,17 @@ impl GitService {
             .index()
             .map_err(|e| AppError::Git(format!("Failed to get index: {}", e)))?;
         Self::collect_conflicts(&mut index)
+    }
+
+    /// True when git left an in-progress rebase on disk.
+    fn rebase_in_progress(path: &str) -> bool {
+        match Self::open_repo(path) {
+            Ok(repo) => {
+                let p = repo.path();
+                p.join("rebase-merge").is_dir() || p.join("rebase-apply").is_dir()
+            }
+            Err(_) => false,
+        }
     }
 
     // ── Git Log ─────────────────────────────────────────────────────────
@@ -3099,13 +3585,41 @@ impl GitService {
     }
 
     pub fn abort_merge(path: &str) -> Result<String, AppError> {
-        let output = Self::run_git_command(path, &["merge", "--abort"])?;
-        Ok(output)
+        Self::ensure_operation_state(path, &["merge"], "abort the merge")?;
+        Self::run_cli_no_editor(path, &["merge", "--abort"], 60, "git merge --abort")
     }
 
     pub fn abort_cherry_pick(path: &str) -> Result<String, AppError> {
-        let output = Self::run_git_command(path, &["cherry-pick", "--abort"])?;
-        Ok(output)
+        Self::ensure_operation_state(path, &["cherry_pick"], "abort the cherry-pick")?;
+        Self::run_cli_no_editor(
+            path,
+            &["cherry-pick", "--abort"],
+            60,
+            "git cherry-pick --abort",
+        )
+    }
+
+    /// Finish a conflicted merge whose conflicts the user has resolved and
+    /// staged. `git merge --continue` is equivalent to committing the pending
+    /// merge; `commit --no-edit` reuses the prepared MERGE_MSG so the user does
+    /// not need to re-type a message, and git itself records MERGE_HEAD as the
+    /// second parent.
+    pub fn merge_continue(path: &str) -> Result<String, AppError> {
+        Self::ensure_operation_state(path, &["merge"], "continue the merge")?;
+        Self::ensure_resolved(path, "continue the merge")?;
+        Self::run_cli_no_editor(path, &["commit", "--no-edit"], 60, "git commit --no-edit")
+    }
+
+    /// Continue an in-progress cherry-pick after conflicts are resolved.
+    pub fn cherry_pick_continue(path: &str) -> Result<String, AppError> {
+        Self::ensure_operation_state(path, &["cherry_pick"], "continue the cherry-pick")?;
+        Self::ensure_resolved(path, "continue the cherry-pick")?;
+        Self::run_cli_no_editor(
+            path,
+            &["cherry-pick", "--continue"],
+            120,
+            "git cherry-pick --continue",
+        )
     }
 
     pub fn bisect_start(path: &str, good: &str, bad: &str) -> Result<BisectState, AppError> {
@@ -3505,6 +4019,62 @@ impl GitService {
         }
     }
 
+    /// Refuse destructive checkouts / rewrites when the working tree or index
+    /// carries uncommitted user changes we would otherwise silently lose.
+    ///
+    /// NOTE: this deliberately looks at *tracked* changes only. It is NOT a
+    /// guarantee that untracked files are safe — a force checkout will happily
+    /// overwrite them. Callers that move the working tree to a different tree
+    /// (fast-forward merge, checkout) must additionally call
+    /// [`Self::ensure_no_untracked_overwrites`].
+    fn ensure_worktree_clean(repo: &Repository) -> Result<(), AppError> {
+        let mut opts = git2::StatusOptions::new();
+        opts.include_untracked(false)
+            .include_ignored(false)
+            .recurse_untracked_dirs(false);
+        let statuses = repo
+            .statuses(Some(&mut opts))
+            .map_err(|e| AppError::Git(format!("Failed to read status: {}", e)))?;
+        if statuses.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::Git(
+                "Working tree has uncommitted changes — commit or stash them first".to_string(),
+            ))
+        }
+    }
+
+    /// Persist `MERGE_HEAD`/`MERGE_MSG` so a libgit2 merge that stopped on
+    /// conflicts becomes a *native* merge the user can resolve, continue, or
+    /// abort with the standard `git merge --continue`/`--abort` flow. We never
+    /// reset the worktree here — the conflict markers and index entries are the
+    /// user's to resolve.
+    ///
+    /// libgit2's `git_merge__setup` (libgit2/src/libgit2/merge.c:2838-2857 and
+    /// :3360-3364) already writes ORIG_HEAD/MERGE_HEAD/MERGE_MODE plus a
+    /// `MERGE_MSG` that ends with the `# Conflicts:` list. Overwriting that file
+    /// destroys the conflict list the user needs, so we only fill in what git
+    /// left missing.
+    fn write_merge_state(repo: &Repository, other: git2::Oid, message: &str) {
+        let git_dir = repo.path();
+
+        let merge_head = git_dir.join("MERGE_HEAD");
+        let mut existing = std::fs::read_to_string(&merge_head).unwrap_or_default();
+        let other_s = other.to_string();
+        if !existing.lines().any(|l| l.trim() == other_s) {
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(&format!("{}\n", other_s));
+            let _ = std::fs::write(&merge_head, existing);
+        }
+
+        let merge_msg = git_dir.join("MERGE_MSG");
+        if !merge_msg.exists() {
+            let _ = std::fs::write(&merge_msg, format!("{}\n", message));
+        }
+    }
+
     /// History rewrites only make sense for commits reachable from HEAD.
     fn ensure_ancestor(
         repo: &Repository,
@@ -3614,6 +4184,12 @@ impl GitService {
 
         let tip = tip.ok_or_else(|| AppError::Git("Nothing to rewrite".to_string()))?;
 
+        // Record where HEAD was *before* the rewrite so the user can always get
+        // back with `git reset --hard ORIG_HEAD` even if no reflog entry survives.
+        if let Some(old_head) = repo.head().ok().and_then(|h| h.target()) {
+            Self::write_orig_head(repo, old_head);
+        }
+
         if detached {
             repo.set_head_detached(tip)
                 .map_err(|e| AppError::Git(format!("Failed to update HEAD: {}", e)))?;
@@ -3696,23 +4272,38 @@ impl GitService {
     }
 
     /// Drop (remove) a specific commit from history, replaying its descendants on
-    /// top of the dropped commit's parent. Fully cross-platform (pure git2).
+    /// top of the dropped commit's parent — implemented with the real
+    /// `git rebase --onto <parent> <commit>` machinery so descendant changes are
+    /// preserved as *patches* (the dropped commit's content is actually removed),
+    /// reflog is written, and conflicts become a native rebase the user can
+    /// continue or abort.
+    ///
+    /// Refuses unsafe cases instead of guessing: root commit, merge commit,
+    /// dirty worktree, detached HEAD, another in-progress operation, HEAD itself,
+    /// or a commit not reachable from HEAD.
     pub fn drop_commit(path: &str, commit_hash: &str) -> Result<String, AppError> {
         let repo = Self::open_repo(path)?;
         Self::ensure_clean_state(&repo)?;
+        Self::ensure_worktree_clean(&repo)?;
+
+        let head = repo
+            .head()
+            .map_err(|e| AppError::Git(format!("HEAD error: {}", e)))?;
+        if !head.is_branch() {
+            return Err(AppError::Git(
+                "Cannot drop a commit while HEAD is detached — check out a branch first"
+                    .to_string(),
+            ));
+        }
+        let head_oid = head
+            .target()
+            .ok_or_else(|| AppError::Git("HEAD has no target".to_string()))?;
 
         let oid = git2::Oid::from_str(commit_hash)
             .map_err(|_| AppError::Git(format!("Invalid commit hash: {}", commit_hash)))?;
         let target = repo
             .find_commit(oid)
             .map_err(|_| AppError::Git(format!("Commit not found: {}", commit_hash)))?;
-
-        let head = repo
-            .head()
-            .map_err(|e| AppError::Git(format!("HEAD error: {}", e)))?;
-        let head_oid = head
-            .target()
-            .ok_or_else(|| AppError::Git("HEAD has no target".to_string()))?;
 
         if oid == head_oid {
             return Err(AppError::Git(
@@ -3721,15 +4312,85 @@ impl GitService {
         }
         Self::ensure_ancestor(&repo, oid, head_oid, commit_hash)?;
 
-        // Dropping the initial commit orphans its descendants (same as `git rebase`).
-        let new_root = target.parent(0).ok().map(|parent| parent.id());
+        if target.parent_count() == 0 {
+            return Err(AppError::Git(
+                "Cannot drop the root commit — it has no parent to rebase onto".to_string(),
+            ));
+        }
+        if target.parent_count() != 1 {
+            return Err(AppError::Git(
+                "Cannot drop a merge commit — it has multiple parents".to_string(),
+            ));
+        }
 
-        Self::replay_history(&repo, oid, new_root)?;
+        // Never silently rewrite topology. `git rebase --onto <parent> <target>`
+        // replays `target..HEAD` *linearly*, which flattens any merge commit in
+        // that range and re-derives its conflict resolution as patches — the
+        // resulting content can silently diverge from the original merge.
+        {
+            let mut revwalk = repo
+                .revwalk()
+                .map_err(|e| AppError::Git(format!("Failed to create revwalk: {}", e)))?;
+            revwalk
+                .push(head_oid)
+                .map_err(|e| AppError::Git(format!("Failed to push HEAD: {}", e)))?;
+            revwalk
+                .hide(oid)
+                .map_err(|e| AppError::Git(format!("Failed to hide target: {}", e)))?;
+            for entry in revwalk {
+                let c = entry.map_err(|e| AppError::Git(format!("Revwalk error: {}", e)))?;
+                let commit = repo
+                    .find_commit(c)
+                    .map_err(|e| AppError::Git(format!("Failed to read commit {}: {}", c, e)))?;
+                if commit.parent_count() > 1 {
+                    let short_c = &c.to_string()[..7];
+                    return Err(AppError::Git(format!(
+                        "Cannot drop commit {} — the history between it and HEAD contains the \
+                         merge commit {} (\"{}\"). Dropping a commit here would flatten that \
+                         merge and re-derive its conflict resolution as patches. Drop commits \
+                         after the merge instead, or rebase onto a branch.",
+                        &commit_hash[..7.min(commit_hash.len())],
+                        short_c,
+                        commit.summary().unwrap_or("(no message)")
+                    )));
+                }
+            }
+        }
 
-        Ok(format!(
-            "Dropped commit {}",
-            &commit_hash[..7.min(commit_hash.len())]
-        ))
+        let parent_oid = target
+            .parent_id(0)
+            .map_err(|e| AppError::Git(format!("Parent error: {}", e)))?;
+        let parent_str = parent_oid.to_string();
+        let short = &commit_hash[..7.min(commit_hash.len())];
+
+        let mut cmd = Self::git_cmd(path);
+        cmd.args(["rebase", "--onto", &parent_str, commit_hash]);
+        match Self::run_with_timeout(path, "git rebase --onto", cmd, 120, None) {
+            Ok(_) => Ok(format!("Dropped commit {}", short)),
+            Err(e) => {
+                // A failed inspection must NEVER trigger an unconditional
+                // `git rebase --abort`: that would discard an in-flight rebase
+                // the user could still recover with --continue / --skip.
+                let conflicts = Self::collect_unmerged_files(path)?;
+                if conflicts.is_empty() {
+                    if Self::rebase_in_progress(path) {
+                        return Err(AppError::Git(format!(
+                            "Dropping commit {} stopped without conflicts and a rebase is still \
+                             in progress — finish it with `git rebase --continue` / `--skip`, or \
+                             undo it with `git rebase --abort`. ({})",
+                            short, e
+                        )));
+                    }
+                    Err(e)
+                } else {
+                    Err(AppError::Git(format!(
+                        "Dropping commit {} hit {} conflict(s) — resolve them, then run `git rebase --continue`, or abort with `git rebase --abort`",
+                        short,
+                        conflicts.len()
+                    )))
+                }
+            }
+        }
     }
 
     // ── Amend / Revert / In-progress recovery ────────────────────────────
@@ -3797,6 +4458,10 @@ impl GitService {
             )
             .map_err(|e| AppError::Git(format!("Failed to amend commit: {}", e)))?;
 
+        // An amend destroys the previous HEAD commit's identity; record it in
+        // ORIG_HEAD so `git reset --hard ORIG_HEAD` can always undo the amend.
+        Self::write_orig_head(&repo, head_oid);
+
         // Move HEAD onto the amended commit (update_ref can't be used because the
         // original HEAD commit is not the new commit's parent).
         let detached = repo
@@ -3856,7 +4521,8 @@ impl GitService {
                 conflicts: vec![],
             }),
             Err(e) => {
-                let conflicts = Self::collect_unmerged_files(path).unwrap_or_default();
+                // A failed inspection must not be mistaken for "no conflicts".
+                let conflicts = Self::collect_unmerged_files(path)?;
                 if conflicts.is_empty() {
                     return Err(AppError::Git(format!("Revert of {} failed: {}", short, e)));
                 }
@@ -3907,7 +4573,9 @@ impl GitService {
     }
 
     fn ensure_resolved(path: &str, op: &str) -> Result<(), AppError> {
-        let conflicts = Self::collect_unmerged_files(path).unwrap_or_default();
+        // Propagate inspection failures: continuing on an unreadable index
+        // would let git resume with unresolved conflicts.
+        let conflicts = Self::collect_unmerged_files(path)?;
         if conflicts.is_empty() {
             Ok(())
         } else {
@@ -4096,8 +4764,8 @@ impl GitService {
     ) -> Vec<(String, Result<String, AppError>)> {
         let mut results = Vec::new();
         for name in branches {
-            let result =
-                Self::delete_branch(path, name).map(|_| format!("Deleted branch '{}'", name));
+            let result = Self::delete_branch(path, name, false)
+                .map(|_| format!("Deleted branch '{}'", name));
             results.push((name.clone(), result));
         }
         results
@@ -4241,12 +4909,28 @@ impl GitService {
 
     pub fn checkout_commit(path: &str, hash: &str) -> Result<(), AppError> {
         let repo = Self::open_repo(path)?;
+        // Never abandon an in-flight merge/rebase/cherry-pick/revert. libgit2
+        // happily calls `set_head_detached` under an active `rebase-merge`,
+        // after which `git rebase --continue` completes *without* the commit the
+        // user had abandoned.
+        Self::ensure_clean_state(&repo)?;
+        // Never force-discard uncommitted work just to view a commit.
+        // GIT-3: keep `.safe()` — a force checkout here would destroy work.
+        Self::ensure_worktree_clean(&repo)?;
         let oid = git2::Oid::from_str(hash)
             .map_err(|e| AppError::Git(format!("Invalid commit hash '{}': {}", hash, e)))?;
         let obj = repo
             .find_object(oid, Some(git2::ObjectType::Commit))
             .map_err(|e| AppError::Git(format!("Commit not found '{}': {}", hash, e)))?;
-        repo.checkout_tree(&obj, Some(CheckoutBuilder::new().force()))
+        // Moving the working tree to a different tree can also clobber an
+        // *untracked* file the target commit introduces.
+        if let (Ok(from), Ok(to)) = (
+            repo.head().and_then(|h| h.peel_to_tree()),
+            obj.peel_to_tree(),
+        ) {
+            Self::ensure_no_untracked_overwrites(&repo, &from, &to)?;
+        }
+        repo.checkout_tree(&obj, Some(CheckoutBuilder::new().safe()))
             .map_err(|e| AppError::Git(format!("Failed to checkout tree: {}", e)))?;
         repo.set_head_detached(oid)
             .map_err(|e| AppError::Git(format!("Failed to set HEAD detached: {}", e)))?;
@@ -4272,8 +4956,8 @@ impl GitBackend for GitService {
     fn create_branch(path: &str, name: &str, from_branch: Option<&str>) -> Result<(), AppError> {
         Self::create_branch(path, name, from_branch)
     }
-    fn delete_branch(path: &str, name: &str) -> Result<(), AppError> {
-        Self::delete_branch(path, name)
+    fn delete_branch(path: &str, name: &str, force: bool) -> Result<(), AppError> {
+        Self::delete_branch(path, name, force)
     }
     fn merge_branch(path: &str, branch_name: &str) -> Result<MergeResult, AppError> {
         Self::merge_branch(path, branch_name)
@@ -4363,7 +5047,11 @@ impl GitBackend for GitService {
 #[cfg(test)]
 mod history_rewrite_tests {
     use super::GitService;
-    use crate::test_support::{commit_file, log_messages, GitFixture};
+    use crate::test_support::{
+        commit_file, commit_file_on_branch, configure_identity, log_messages, reset_hard_to_head,
+        GitFixture,
+    };
+    use std::path::Path;
 
     #[test]
     fn reword_preserves_message_verbatim_including_special_characters() {
@@ -4419,6 +5107,188 @@ mod history_rewrite_tests {
         assert!(GitService::reword_commit(path, &tip, "new message").is_err());
         assert!(GitService::drop_commit(path, &tip).is_err());
         assert!(GitService::reword_commit(path, &tip, "   ").is_err());
+    }
+
+    // GIT-5: dropping a commit must remove that commit's file changes from the
+    // descendant history, not merely relabel the log.
+    #[test]
+    fn drop_removes_dropped_commits_content_from_tree() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "a\n", "first");
+        let second = commit_file(&fixture, "b.txt", "b\n", "second");
+        commit_file(&fixture, "c.txt", "c\n", "third");
+
+        GitService::drop_commit(path, &second).expect("drop succeeds");
+
+        let root = Path::new(path);
+        assert!(
+            !root.join("b.txt").exists(),
+            "the dropped commit's file must be gone from the working tree"
+        );
+        assert!(root.join("a.txt").exists(), "earlier file preserved");
+        assert!(root.join("c.txt").exists(), "later file preserved");
+
+        // The commit graph must no longer contain the dropped commit, and the
+        // surviving descendant's only parent must be the dropped commit's parent.
+        let repo = fixture.open();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.parent_count(), 1);
+        let parent = head.parent(0).unwrap();
+        assert_eq!(parent.message().unwrap().trim(), "first");
+        assert!(repo
+            .find_commit(git2::Oid::from_str(&second).unwrap())
+            .is_ok());
+    }
+
+    // GIT-6: a dirty worktree must block history rewrites instead of being lost.
+    #[test]
+    fn drop_refuses_dirty_worktree_without_losing_changes() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "a\n", "first");
+        let second = commit_file(&fixture, "b.txt", "b\n", "second");
+        commit_file(&fixture, "c.txt", "c\n", "third");
+
+        std::fs::write(Path::new(path).join("a.txt"), "precious uncommitted\n").unwrap();
+        let result = GitService::drop_commit(path, &second);
+
+        assert!(result.is_err(), "dirty worktree must abort the drop");
+        assert_eq!(
+            std::fs::read_to_string(Path::new(path).join("a.txt")).unwrap(),
+            "precious uncommitted\n",
+            "uncommitted work must be preserved"
+        );
+    }
+
+    // GIT-5/GIT-6: unsafe targets are refused with clear errors, not guessed at.
+    #[test]
+    fn drop_refuses_unsupported_targets() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "a\n", "first");
+        commit_file(&fixture, "b.txt", "b\n", "second");
+
+        // Root commit (oldest, no parent).
+        let root_oid = {
+            let repo = fixture.open();
+            let mut walk = repo.revwalk().unwrap();
+            walk.push_head().unwrap();
+            let mut all: Vec<git2::Oid> = walk.map(|o| o.unwrap()).collect();
+            all.reverse(); // oldest first
+            *all.first().unwrap()
+        };
+        assert!(
+            GitService::drop_commit(path, &root_oid.to_string()).is_err(),
+            "root commit must be refused"
+        );
+
+        // Merge commit that is an ancestor of HEAD (two parents) must be refused.
+        {
+            let repo = fixture.open();
+            let head = repo.head().unwrap().peel_to_commit().unwrap();
+            let sig = git2::Signature::now("t", "t@t").unwrap();
+            let side = repo
+                .commit(None, &sig, &sig, "side", &head.tree().unwrap(), &[&head])
+                .unwrap();
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "merge",
+                &head_commit.tree().unwrap(),
+                &[&head_commit, &repo.find_commit(side).unwrap()],
+            )
+            .unwrap();
+        }
+        let merge = fixture
+            .open()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+        commit_file(&fixture, "c.txt", "c\n", "after-merge");
+        assert!(
+            GitService::drop_commit(path, &merge.to_string()).is_err(),
+            "merge commit must be refused"
+        );
+    }
+
+    // GIT-4: removing an unmerged branch must require explicit force.
+    #[test]
+    fn delete_branch_refuses_unmerged_then_allows_force() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "a\n", "first");
+
+        {
+            let repo = fixture.open();
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("feature", &head_commit, false).unwrap();
+        }
+        commit_file_on_branch(&fixture, "feature", "f.txt", "f\n", "feature work");
+        reset_hard_to_head(&fixture);
+
+        // The feature tip is not reachable from HEAD -> refuse without force.
+        assert!(
+            GitService::delete_branch(path, "feature", false).is_err(),
+            "unmerged branch deletion must be refused"
+        );
+        assert!(fixture
+            .open()
+            .find_branch("feature", git2::BranchType::Local)
+            .is_ok());
+        // Explicit force deletes it.
+        GitService::delete_branch(path, "feature", true).expect("force delete succeeds");
+        assert!(fixture
+            .open()
+            .find_branch("feature", git2::BranchType::Local)
+            .is_err());
+    }
+
+    // GIT-4: a branch fully contained in HEAD is deleted without force.
+    #[test]
+    fn delete_branch_allows_merged_branch() {
+        let fixture = GitFixture::new();
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "a\n", "first");
+        {
+            let repo = fixture.open();
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("behind", &head_commit, false).unwrap();
+        }
+        commit_file(&fixture, "b.txt", "b\n", "second"); // HEAD advances past 'behind'
+
+        GitService::delete_branch(path, "behind", false).expect("merged branch deletes fine");
+    }
+
+    // GIT-3: checking out a commit must not force-discard a dirty worktree.
+    #[test]
+    fn checkout_commit_refuses_dirty_worktree() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        let target = commit_file(&fixture, "a.txt", "a\n", "first");
+        commit_file(&fixture, "b.txt", "b\n", "second");
+
+        std::fs::write(Path::new(path).join("a.txt"), "keep me\n").unwrap();
+        assert!(
+            GitService::checkout_commit(path, &target).is_err(),
+            "dirty worktree must block checkout_commit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(Path::new(path).join("a.txt")).unwrap(),
+            "keep me\n"
+        );
+
+        reset_hard_to_head(&fixture);
+        GitService::checkout_commit(path, &target).expect("clean checkout succeeds");
     }
 }
 
@@ -4714,5 +5584,766 @@ mod git_workflow_tests {
 
         assert!(GitService::delete_remote_branch(path, "", "main").is_err());
         assert!(GitService::delete_remote_branch(path, "origin", "--delete").is_err());
+    }
+
+    // GIT-2: a merge conflict must leave recoverable native Git state (MERGE_HEAD
+    // + conflict entries), not silently hard-reset the repo.
+    #[test]
+    fn merge_conflict_is_preserved_and_abort_restores() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "f.txt", "base\n", "base");
+        {
+            let repo = fixture.open();
+            let head = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("side", &head, false).unwrap();
+        }
+        commit_file(&fixture, "f.txt", "main\n", "main change");
+        commit_file_on_branch(&fixture, "side", "f.txt", "side\n", "side change");
+        reset_hard_to_head(&fixture);
+
+        let result = GitService::merge_branch(path, "side").expect("merge returns a result");
+        assert!(!result.success, "conflicting merge is not success");
+        assert!(result.conflicts.contains(&"f.txt".to_string()));
+        assert!(
+            fixture.open().path().join("MERGE_HEAD").exists(),
+            "conflict state must be preserved as native merge"
+        );
+        {
+            let repo = fixture.open();
+            let index = repo.index().unwrap();
+            assert!(
+                index.has_conflicts(),
+                "index must retain conflict entries for the user to resolve"
+            );
+        }
+
+        GitService::abort_merge(path).expect("abort merge succeeds");
+        assert!(!fixture.open().path().join("MERGE_HEAD").exists());
+        assert_eq!(
+            read_worktree_file(&fixture, "f.txt"),
+            "main\n",
+            "abort restores pre-merge content"
+        );
+    }
+}
+
+#[cfg(test)]
+mod credential_env_tests {
+    use super::*;
+    use crate::models::GitCredential;
+    use crate::test_support::GitFixture;
+
+    // SEC-1: the askpass helper must resolve the secret from the OS Keychain by
+    // credential id, never from an env var carrying the secret itself.
+    #[test]
+    fn askpass_script_resolves_keychain_not_env_secret() {
+        let script = GitService::askpass_script().expect("askpass script");
+        let text = std::fs::read_to_string(script).expect("read script");
+        assert!(
+            text.contains("security find-generic-password"),
+            "askpass must read the Keychain via `security`"
+        );
+        assert!(
+            !text.contains("GIT_CREDS_SECRET\""),
+            "askpass must not read a plaintext secret env var"
+        );
+    }
+
+    // SEC-1: git_cmd must put only the credential id (non-secret) in the child
+    // environment for a Keychain-backed credential.
+    #[test]
+    fn git_cmd_passes_credential_id_never_secret() {
+        let fixture = GitFixture::new();
+        let path = fixture.path();
+        {
+            let repo = fixture.open();
+            repo.remote("origin", "https://example.com/team/repo.git")
+                .expect("create remote");
+        }
+        GitService::set_git_credentials(vec![GitCredential {
+            id: "cred-1".into(),
+            project_path: String::new(),
+            remote_url: "https://example.com/team/repo.git".into(),
+            username: "alice".into(),
+            secret: String::new(),
+            secret_store: "keychain".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }]);
+        let cmd = GitService::git_cmd(path);
+        let envs: std::collections::HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                v.map(|v| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+        // Restore the global cache so other tests are unaffected.
+        GitService::set_git_credentials(vec![]);
+
+        assert_eq!(
+            envs.get("GIT_CREDS_ID").map(String::as_str),
+            Some("cred-1"),
+            "credential id must be passed for Keychain resolution"
+        );
+        assert!(
+            !envs.contains_key("GIT_CREDS_SECRET"),
+            "the secret must never be passed through the child environment"
+        );
+        assert!(
+            !envs.contains_key("GIT_CREDS_SECRET_FILE"),
+            "no secret file is needed for a Keychain-backed credential"
+        );
+        assert_eq!(
+            envs.get("GIT_CREDS_USERNAME").map(String::as_str),
+            Some("alice")
+        );
+    }
+}
+
+#[cfg(test)]
+mod gate_b_regression_tests {
+    use super::GitService;
+    use crate::test_support::{
+        commit_file, commit_file_on_branch, configure_identity, log_messages, reset_hard_to_head,
+        GitFixture,
+    };
+    use git2::RepositoryState;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    fn read_worktree_file(fixture: &GitFixture, file: &str) -> String {
+        std::fs::read_to_string(Path::new(fixture.path()).join(file)).expect("read worktree file")
+    }
+
+    fn git_dir(fixture: &GitFixture) -> PathBuf {
+        Path::new(fixture.path()).join(".git")
+    }
+
+    fn head_oid(fixture: &GitFixture) -> String {
+        fixture
+            .open()
+            .head()
+            .expect("read HEAD")
+            .target()
+            .expect("HEAD oid")
+            .to_string()
+    }
+
+    fn head_branch_name(fixture: &GitFixture) -> String {
+        fixture
+            .open()
+            .head()
+            .expect("read HEAD")
+            .shorthand()
+            .expect("branch shorthand")
+            .to_string()
+    }
+
+    fn branch_at_head(fixture: &GitFixture, name: &str) {
+        let repo = fixture.open();
+        let oid = repo.head().expect("read HEAD").target().expect("HEAD oid");
+        let commit = repo.find_commit(oid).expect("find HEAD commit");
+        repo.branch(name, &commit, false).expect("create branch");
+    }
+
+    // ── B1: cherry-pick must actually apply and must never fake success ──────
+
+    #[test]
+    fn cherry_pick_applies_content_and_creates_a_real_commit() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "base\n", "base");
+        branch_at_head(&fixture, "feat");
+        let feat = commit_file_on_branch(&fixture, "feat", "feat.txt", "FEAT\n", "add feat.txt");
+        reset_hard_to_head(&fixture);
+
+        let before = head_oid(&fixture);
+        let result = GitService::cherry_pick(path, &feat).expect("cherry-pick");
+
+        assert!(
+            result.success,
+            "clean cherry-pick must succeed: {:?}",
+            result
+        );
+        assert_ne!(head_oid(&fixture), before, "HEAD must advance");
+        assert_eq!(
+            read_worktree_file(&fixture, "feat.txt"),
+            "FEAT\n",
+            "the cherry-picked content must be in the working tree"
+        );
+        assert_eq!(log_messages(&fixture)[0], "add feat.txt");
+        let repo = fixture.open();
+        assert_eq!(repo.state(), RepositoryState::Clean);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert!(
+            head.tree().unwrap().get_path(Path::new("feat.txt")).is_ok(),
+            "the new commit's tree must contain feat.txt"
+        );
+    }
+
+    #[test]
+    fn conflicted_cherry_pick_preserves_native_state_and_abort_restores_it() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "base\n", "base");
+        branch_at_head(&fixture, "feat");
+        let feat = commit_file_on_branch(&fixture, "feat", "a.txt", "feat\n", "feat change");
+        reset_hard_to_head(&fixture);
+        commit_file(&fixture, "a.txt", "main\n", "main change");
+
+        let result = GitService::cherry_pick(path, &feat).expect("conflicted cherry-pick returns");
+
+        assert!(!result.success, "a conflicted cherry-pick is not a success");
+        assert!(
+            result.conflicts.iter().any(|f| f == "a.txt"),
+            "conflicts must be reported: {:?}",
+            result.conflicts
+        );
+        assert!(
+            git_dir(&fixture).join("CHERRY_PICK_HEAD").exists(),
+            "native CHERRY_PICK_HEAD must exist so `git cherry-pick --abort` works"
+        );
+        let worktree = read_worktree_file(&fixture, "a.txt");
+        assert!(
+            worktree.contains("<<<<<<<") && worktree.contains(">>>>>>>"),
+            "conflict markers must be in the working tree, got: {}",
+            worktree
+        );
+        assert!(
+            fixture.open().index().expect("index").has_conflicts(),
+            "the repository index must carry the conflict entries"
+        );
+
+        GitService::abort_cherry_pick(path).expect("abort");
+
+        assert_eq!(
+            read_worktree_file(&fixture, "a.txt"),
+            "main\n",
+            "abort must restore the original state exactly"
+        );
+        assert!(!git_dir(&fixture).join("CHERRY_PICK_HEAD").exists());
+        assert_eq!(fixture.open().state(), RepositoryState::Clean);
+    }
+
+    #[test]
+    fn cherry_pick_continue_after_resolution_creates_the_commit() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        commit_file(&fixture, "a.txt", "base\n", "base");
+        branch_at_head(&fixture, "feat");
+        let feat = commit_file_on_branch(&fixture, "feat", "a.txt", "feat\n", "feat change");
+        reset_hard_to_head(&fixture);
+        commit_file(&fixture, "a.txt", "main\n", "main change");
+
+        let result = GitService::cherry_pick(path, &feat).expect("conflicted cherry-pick");
+        assert!(!result.success);
+
+        fixture.write_file("a.txt", "resolved\n");
+        GitService::stage_file(path, "a.txt").expect("stage resolution");
+        GitService::cherry_pick_continue(path).expect("continue");
+
+        assert_eq!(log_messages(&fixture)[0], "feat change");
+        assert_eq!(read_worktree_file(&fixture, "a.txt"), "resolved\n");
+        assert!(!git_dir(&fixture).join("CHERRY_PICK_HEAD").exists());
+        assert_eq!(fixture.open().state(), RepositoryState::Clean);
+    }
+
+    #[test]
+    fn cherry_pick_range_applies_every_commit_in_order() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        let main_branch = head_branch_name(&fixture);
+        let base = commit_file(&fixture, "a.txt", "base\n", "base");
+
+        // Build the feature branch with real checkouts so every commit's tree is
+        // correct (staging into the main index would produce a tree that drops
+        // files added by earlier branch commits).
+        GitService::run_cli(path, &["checkout", "-b", "feat"], 60, "git checkout")
+            .expect("create and switch to feat");
+        commit_file(&fixture, "b.txt", "B\n", "f1");
+        commit_file(&fixture, "c.txt", "C\n", "f2");
+        let f2 = head_oid(&fixture);
+        GitService::run_cli(path, &["checkout", &main_branch], 60, "git checkout")
+            .expect("switch back to the main branch");
+
+        let result = GitService::cherry_pick_range(path, &base, &f2).expect("range cherry-pick");
+
+        assert!(
+            result.success,
+            "range cherry-pick must succeed: {:?}",
+            result
+        );
+        assert_eq!(
+            log_messages(&fixture),
+            vec![
+                "f2".to_string(),
+                "f1".to_string(),
+                "base".to_string(),
+                "Initial commit".to_string(),
+            ],
+            "ordering must be preserved and every commit applied"
+        );
+        assert_eq!(read_worktree_file(&fixture, "b.txt"), "B\n");
+        assert_eq!(read_worktree_file(&fixture, "c.txt"), "C\n");
+    }
+
+    #[test]
+    fn already_applied_cherry_pick_is_never_reported_as_success() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        let c1 = commit_file(&fixture, "a.txt", "1\n", "c1");
+
+        let result = GitService::cherry_pick(path, &c1);
+
+        assert!(
+            result.as_ref().map(|m| !m.success).unwrap_or(true),
+            "an already-applied cherry-pick must never report success: {:?}",
+            result
+        );
+    }
+
+    // ── B2: fast-forward merge must not destroy untracked files ─────────────
+
+    #[test]
+    fn fast_forward_merge_refuses_to_overwrite_an_untracked_file() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        branch_at_head(&fixture, "feature");
+        let _tip = commit_file_on_branch(
+            &fixture,
+            "feature",
+            "new.txt",
+            "BRANCH VERSION\n",
+            "add new.txt",
+        );
+        reset_hard_to_head(&fixture);
+        fixture.write_file("new.txt", "PRECIOUS UNTRACKED USER DATA\n");
+
+        let result = GitService::merge_branch(path, "feature");
+
+        assert!(
+            result.is_err(),
+            "fast-forward merge must refuse to overwrite an untracked file, got {:?}",
+            result
+        );
+        assert_eq!(
+            read_worktree_file(&fixture, "new.txt"),
+            "PRECIOUS UNTRACKED USER DATA\n",
+            "the user's untracked file must be untouched"
+        );
+    }
+
+    #[test]
+    fn fast_forward_merge_on_detached_head_never_creates_a_branch_named_head() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        branch_at_head(&fixture, "feature");
+        let _tip = commit_file_on_branch(
+            &fixture,
+            "feature",
+            "new.txt",
+            "BRANCH VERSION\n",
+            "add new.txt",
+        );
+        reset_hard_to_head(&fixture);
+        {
+            let repo = fixture.open();
+            let oid = repo.head().expect("HEAD").target().expect("oid");
+            repo.set_head_detached(oid).expect("detach HEAD");
+        }
+
+        let result = GitService::merge_branch(path, "feature");
+
+        assert!(
+            result.is_err(),
+            "detached HEAD must be refused, got {:?}",
+            result
+        );
+        let repo = fixture.open();
+        assert!(
+            repo.find_reference("refs/heads/HEAD").is_err(),
+            "a branch literally named HEAD must never be created"
+        );
+        assert!(repo.head_detached().expect("head_detached"));
+    }
+
+    // ── B3: branch deletion must fail closed ────────────────────────────────
+
+    #[test]
+    fn delete_branch_refuses_on_unborn_head_and_preserves_the_ref() {
+        let fixture = GitFixture::new();
+        let path = fixture.path();
+        let main_branch = fixture
+            .open()
+            .head()
+            .expect("HEAD")
+            .shorthand()
+            .expect("shorthand")
+            .to_string();
+        {
+            let repo = fixture.open();
+            repo.set_head("refs/heads/fresh").expect("unborn HEAD");
+        }
+
+        let err = GitService::delete_branch(path, &main_branch, false);
+
+        assert!(
+            err.is_err(),
+            "unborn/orphan HEAD must refuse deletion: {:?}",
+            err
+        );
+        let repo = fixture.open();
+        assert!(
+            repo.find_reference(&format!("refs/heads/{}", main_branch))
+                .is_ok(),
+            "the branch ref must survive a refused deletion"
+        );
+
+        GitService::delete_branch(path, &main_branch, true)
+            .expect("explicit force deletion must still be possible");
+        assert!(fixture
+            .open()
+            .find_reference(&format!("refs/heads/{}", main_branch))
+            .is_err());
+    }
+
+    #[test]
+    fn delete_branch_allows_merged_and_refuses_unmerged() {
+        let fixture = GitFixture::new();
+        let path = fixture.path();
+        branch_at_head(&fixture, "merged");
+        GitService::delete_branch(path, "merged", false).expect("merged branch deletes");
+
+        branch_at_head(&fixture, "unmerged");
+        let _tip = commit_file_on_branch(&fixture, "unmerged", "u.txt", "u\n", "unmerged work");
+        reset_hard_to_head(&fixture);
+
+        let err = GitService::delete_branch(path, "unmerged", false);
+        assert!(err.is_err(), "unmerged branch must be refused: {:?}", err);
+        assert!(fixture.open().find_reference("refs/heads/unmerged").is_ok());
+
+        GitService::delete_branch(path, "unmerged", true).expect("force deletes");
+    }
+
+    // ── B4: drop_commit must not flatten merge history ─────────────────────
+
+    #[test]
+    fn drop_commit_refuses_when_the_range_contains_a_merge_commit() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        let _c1 = commit_file(&fixture, "a.txt", "1\n", "c1");
+        let c2 = commit_file(&fixture, "a.txt", "2\n", "c2");
+        let _c3 = commit_file(&fixture, "a.txt", "3\n", "c3");
+        branch_at_head(&fixture, "side");
+        let _side = commit_file_on_branch(&fixture, "side", "side.txt", "s\n", "side commit");
+        reset_hard_to_head(&fixture);
+        GitService::run_cli(
+            path,
+            &["merge", "--no-ff", "--no-edit", "side"],
+            60,
+            "git merge",
+        )
+        .expect("create merge commit");
+
+        let head_before = head_oid(&fixture);
+        let messages_before = log_messages(&fixture);
+
+        let err = GitService::drop_commit(path, &c2);
+
+        assert!(
+            err.is_err(),
+            "dropping a commit below a merge must be refused: {:?}",
+            err
+        );
+        assert_eq!(head_oid(&fixture), head_before, "refs must be unchanged");
+        assert_eq!(log_messages(&fixture), messages_before);
+        let repo = fixture.open();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.parent_count(), 2, "the merge commit must survive");
+    }
+
+    // ── B5: the app must be able to complete its own conflicted merge ───────
+
+    fn conflicting_merge_fixture() -> (GitFixture, String) {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path().to_string();
+        commit_file(&fixture, "a.txt", "base\n", "base");
+        branch_at_head(&fixture, "feature");
+        let _tip =
+            commit_file_on_branch(&fixture, "feature", "a.txt", "feature\n", "feature change");
+        reset_hard_to_head(&fixture);
+        commit_file(&fixture, "a.txt", "main\n", "main change");
+        (fixture, path)
+    }
+
+    #[test]
+    fn conflicted_merge_continue_creates_a_two_parent_commit() {
+        let (fixture, path) = conflicting_merge_fixture();
+
+        let result = GitService::merge_branch(&path, "feature").expect("conflicted merge");
+        assert!(!result.success, "conflicted merge must not report success");
+        assert!(git_dir(&fixture).join("MERGE_HEAD").exists());
+
+        fixture.write_file("a.txt", "resolved\n");
+        GitService::stage_file(&path, "a.txt").expect("stage resolution");
+        GitService::merge_continue(&path).expect("continue merge");
+
+        let repo = fixture.open();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.parent_count(), 2, "merge parent must not be lost");
+        let feature_tip = repo
+            .refname_to_id("refs/heads/feature")
+            .expect("feature tip");
+        assert_eq!(head.parent_id(1).expect("second parent"), feature_tip);
+        assert!(
+            !git_dir(&fixture).join("MERGE_HEAD").exists(),
+            "MERGE_HEAD must be gone after the merge commit"
+        );
+        assert_eq!(repo.state(), RepositoryState::Clean);
+        assert_eq!(read_worktree_file(&fixture, "a.txt"), "resolved\n");
+    }
+
+    #[test]
+    fn commit_during_a_merge_records_merge_head_as_second_parent() {
+        let (fixture, path) = conflicting_merge_fixture();
+
+        let result = GitService::merge_branch(&path, "feature").expect("conflicted merge");
+        assert!(!result.success);
+
+        fixture.write_file("a.txt", "resolved\n");
+        GitService::stage_file(&path, "a.txt").expect("stage resolution");
+        GitService::commit(&path, "merged by hand").expect("commit");
+
+        let repo = fixture.open();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.parent_count(), 2);
+        assert!(!git_dir(&fixture).join("MERGE_HEAD").exists());
+        assert_eq!(repo.state(), RepositoryState::Clean);
+    }
+
+    #[test]
+    fn merge_squash_conflict_leaves_no_native_merge_state() {
+        let (fixture, path) = conflicting_merge_fixture();
+
+        let result = GitService::merge_squash(&path, "feature").expect("squash");
+
+        assert!(!result.success, "conflicted squash must not report success");
+        assert!(
+            !git_dir(&fixture).join("MERGE_HEAD").exists(),
+            "a conflicted squash must not leave a native MERGE state behind"
+        );
+        assert_ne!(fixture.open().state(), RepositoryState::Merge);
+    }
+
+    // ── B6: recovery, locks, editor and process trees ───────────────────────
+
+    #[test]
+    fn checkout_commit_refuses_while_a_rebase_is_in_progress() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+        let path = fixture.path();
+        let first = commit_file(&fixture, "a.txt", "base\n", "base");
+        branch_at_head(&fixture, "feature");
+        let _tip =
+            commit_file_on_branch(&fixture, "feature", "a.txt", "feature\n", "feature change");
+        reset_hard_to_head(&fixture);
+        commit_file(&fixture, "a.txt", "main\n", "main change");
+
+        let rebase = GitService::run_cli(path, &["rebase", "feature"], 60, "git rebase");
+        assert!(rebase.is_err(), "the rebase must stop on conflicts");
+        assert!(
+            git_dir(&fixture).join("rebase-merge").exists()
+                || git_dir(&fixture).join("rebase-apply").exists(),
+            "a rebase must actually be in progress for this test to mean anything"
+        );
+
+        let head_before = head_oid(&fixture);
+        let err = GitService::checkout_commit(path, &first);
+
+        assert!(
+            err.is_err(),
+            "checkout_commit must refuse during an in-flight rebase: {:?}",
+            err
+        );
+        assert_eq!(head_oid(&fixture), head_before);
+    }
+
+    #[test]
+    fn git_cmd_disables_interactive_editors() {
+        let fixture = GitFixture::new();
+        configure_identity(&fixture);
+
+        let out = GitService::run_cli(fixture.path(), &["var", "GIT_EDITOR"], 30, "git var")
+            .expect("git var GIT_EDITOR");
+
+        assert_eq!(out.trim(), "true");
+    }
+
+    #[test]
+    fn index_lock_diagnostic_reports_without_removing_a_recent_lock() {
+        let fixture = GitFixture::new();
+        let path = fixture.path();
+        let lock = git_dir(&fixture).join("index.lock");
+        std::fs::write(&lock, "").expect("create lock");
+
+        let diag = GitService::index_lock_status(path).expect("status");
+        assert_eq!(diag.state, "present");
+        assert!(diag.age_secs.is_some());
+        assert!(diag.recovery.contains("index.lock"));
+        assert!(
+            lock.exists(),
+            "a read-only diagnostic must never delete the lock"
+        );
+    }
+
+    #[test]
+    fn index_lock_diagnostic_never_removes_an_old_lock() {
+        let fixture = GitFixture::new();
+        let path = fixture.path();
+        let lock = git_dir(&fixture).join("index.lock");
+        std::fs::write(&lock, "").expect("create lock");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock)
+            .expect("open lock");
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .expect("backdate lock");
+        drop(file);
+
+        let diag = GitService::index_lock_status(path).expect("status");
+        assert_eq!(
+            diag.state, "present",
+            "an old lock is still reported as present; file age never implies 'stale'"
+        );
+        assert!(diag.age_secs.unwrap_or(0) >= 3600);
+        assert!(lock.exists(), "file age must never trigger deletion");
+    }
+
+    #[test]
+    fn index_lock_diagnostic_reports_none_without_a_lock() {
+        let fixture = GitFixture::new();
+        let diag = GitService::index_lock_status(fixture.path()).expect("status");
+        assert_eq!(diag.state, "none");
+        assert!(diag.age_secs.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_lock_held_by_external_git_dir_process_is_never_removed() {
+        // Regression for the audit's reproduced race: an external Git client
+        // launched as `GIT_DIR=/repo/.git git ...` has a cwd and argv outside
+        // the repository, so the old process scan missed it and
+        // `clear_stale_index_lock` deleted a live lock. The application must
+        // now only diagnose the lock and leave the file untouched.
+        use std::os::unix::fs::MetadataExt;
+
+        let fixture = GitFixture::new();
+        let path = fixture.path().to_string();
+        let lock = git_dir(&fixture).join("index.lock");
+        let mut holder = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("touch \"$GIT_DIR/index.lock\"; while :; do sleep 1; done")
+            .env("GIT_DIR", git_dir(&fixture))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn external lock holder");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !lock.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lock.exists(),
+            "the external GIT_DIR process must actually hold the lock"
+        );
+
+        let before = std::fs::metadata(&lock).expect("lock metadata");
+        let diag = GitService::index_lock_status(&path).expect("status");
+        let after = std::fs::metadata(&lock).expect("lock metadata after diagnosis");
+
+        assert_eq!(diag.state, "present");
+        assert!(
+            lock.exists(),
+            "diagnosing a live external lock must not delete it"
+        );
+        assert_eq!(before.ino(), after.ino(), "the lock file must be untouched");
+
+        let _ = holder.kill();
+        let _ = holder.wait();
+    }
+
+    #[test]
+    fn no_automatic_index_lock_removal_api_exists() {
+        // Source inspection, not behavioural proof: the deletion primitive and
+        // the age-based "stale" decision must not come back. `concat!` keeps
+        // these needles out of the source text itself.
+        let src = include_str!("git_service.rs");
+        assert!(!src.contains(concat!("fn clear_stale_", "index_lock")));
+        assert!(!src.contains(concat!("remove_file(&", "lock)")));
+        assert!(!src.contains(concat!("STALE_INDEX_", "LOCK_SECS")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_timed_out_git_reaps_the_whole_process_tree() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .process_group(0)
+            .spawn()
+            .expect("spawn shell");
+
+        let mut grandchild: Option<i32> = None;
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    grandchild = Some(pid);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let grandchild = grandchild.expect("grandchild pid recorded");
+
+        GitService::kill_child_tree(&mut child);
+
+        let mut alive = true;
+        for _ in 0..40 {
+            let status = std::process::Command::new("/bin/kill")
+                .args(["-0", &grandchild.to_string()])
+                .status();
+            alive = matches!(status, Ok(s) if s.success());
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "grandchild process {} survived the kill — it would still hold repository locks",
+            grandchild
+        );
     }
 }

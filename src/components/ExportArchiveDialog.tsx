@@ -1,6 +1,5 @@
 import { useState, useCallback, memo } from "react";
 import { useTranslation } from "react-i18next";
-import { save } from "@tauri-apps/plugin-dialog";
 import { createArchive } from "../lib/tauri";
 import { SelectDropdown } from "./ui/SelectDropdown";
 import { Modal, PrimaryButton } from "./ui/primitives";
@@ -9,11 +8,6 @@ const FORMAT_OPTIONS = [
   { value: "zip", label: "ZIP (.zip)" },
   { value: "tar.gz", label: "TAR.GZ (.tar.gz)" },
 ];
-
-const FORMAT_EXTENSIONS: Record<string, string> = {
-  zip: "zip",
-  "tar.gz": "tar.gz",
-};
 
 interface Props {
   open: boolean;
@@ -35,20 +29,23 @@ export default memo(function ExportArchiveDialog({
   const [loading, setLoading] = useState(false);
 
   const handleExport = useCallback(async () => {
-    const ext = FORMAT_EXTENSIONS[format];
-    const filePath = await save({
-      filters: [{ name: format.toUpperCase(), extensions: [ext] }],
-      defaultPath: `archive.${ext}`,
-    });
-    if (!filePath) return;
-
     setLoading(true);
     try {
-      const result = await createArchive(repoPath, format, filePath);
+      // The backend opens the native save dialog and owns the destination;
+      // this call only carries the format. `null` means the user cancelled.
+      const result = await createArchive(repoPath, format);
+      if (result === null) return;
       onSuccess(t("exportArchive.exportedTo", { path: result }));
       onClose();
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : typeof e === "object" && e !== null && "message" in e ? String((e as { message: unknown }).message) : String(e);
+      const msg =
+        e instanceof Error
+          ? e.message
+          : typeof e === "object" && e !== null && "message" in e
+            ? String((e as { message: unknown }).message)
+            : String(e);
+      // A declined overwrite is a deliberate user decision, not an error.
+      if (/cancel/i.test(msg)) return;
       onError(t("exportArchive.failed", { msg }));
     } finally {
       setLoading(false);

@@ -1,0 +1,37 @@
+{
+  "identifier": "terminal",
+  "description": "P0-5: capabilities for the standalone (global-hotkey summoned) terminal window ONLY. This window hosts the shared terminal session list but must NOT inherit the main window's full command surface: it is granted exactly the terminal I/O commands, the per-session ownership transitions, and the read-only (plus the run-preset / open-in-* UI affordances it actually invokes) queries its UI calls. NO filesystem read/write, NO shell, NO git mutation (switch_branch is deliberately absent and the UI suppresses its branch control in this window), NO credential/settings-write, NO archive, and NO security commands. Deny-by-default: anything not listed here is rejected by the IPC ACL.",
+  "windows": ["terminal"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-is-focused",
+    "core:window:allow-hide",
+
+    "allow-terminal-list",
+    "allow-terminal-get-active",
+    "allow-terminal-open",
+    "allow-terminal-write",
+    "allow-terminal-resize",
+    "allow-terminal-close",
+    "allow-terminal-set-active",
+    "allow-terminal-reorder",
+    "allow-terminal-set-title",
+    "allow-terminal-window-dismiss",
+
+    "allow-terminal-claim-session",
+    "allow-terminal-release-session",
+    "allow-terminal-claim-sessions",
+    "allow-terminal-release-sessions",
+
+    "allow-list-projects",
+    "allow-list-project-scripts",
+    "allow-list-custom-commands",
+    "allow-list-run-presets",
+    "allow-get-settings",
+    "allow-create-run-preset",
+    "allow-delete-run-preset",
+    "allow-open-in-finder",
+    "allow-open-in-terminal"
+  ]
+}

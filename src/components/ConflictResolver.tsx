@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback, memo } from "react";
 import { useTranslation } from "react-i18next";
-import { writeTextFile } from "@tauri-apps/plugin-fs";
 import * as api from "../lib/tauri";
-import { parseError } from "../lib/types";
+import { parseError, type GitOperationState } from "../lib/types";
 
 // ── Conflict marker parsing ─────────────────────────────────────────────────
 // The working-tree file of a conflicted path carries git's conflict markers
@@ -115,22 +114,29 @@ interface ConflictResolverProps {
   onSuccess: (msg: string) => void;
   onError: (msg: string) => void;
   onRefresh: () => void;
+  /** Called after the in-flight operation was continued or aborted. */
+  onComplete?: () => void;
 }
 
-function joinRepoPath(path: string, filePath: string): string {
-  return `${path.replace(/\/+$/, "")}/${filePath}`;
-}
+// GATE D2: no renderer-side path joining. The backend resolves `file` against a
+// registered project root, refuses traversal and refuses symlinks, so a crafted
+// repository whose conflicted entry is a symlink to ~/.zshrc can no longer make
+// "apply resolution" overwrite that file.
 
 export const ConflictResolver = memo(function ConflictResolver({
   path,
   onSuccess,
   onError,
   onRefresh,
+  onComplete,
 }: ConflictResolverProps) {
   const { t } = useTranslation();
   const [conflicts, setConflicts] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [resolving, setResolving] = useState<string | null>(null);
+  // Which native operation left these conflicts behind — it decides which
+  // continue/abort backend command is correct.
+  const [opState, setOpState] = useState<GitOperationState>("merge");
   // Per-file hunk state: parsed sections + one choice per conflict hunk.
   const [preview, setPreview] = useState<{
     file: string;
@@ -144,6 +150,9 @@ export const ConflictResolver = memo(function ConflictResolver({
       const files = await api.gitListConflicts(path);
       setConflicts(files);
     } catch { /* ignore */ }
+    try {
+      setOpState(await api.gitOperationState(path));
+    } catch { /* keep previous */ }
   }, [path]);
 
   useEffect(() => { loadConflicts(); }, [loadConflicts]);
@@ -172,7 +181,7 @@ export const ConflictResolver = memo(function ConflictResolver({
     }
     setPreviewLoading(true);
     try {
-      const content = await api.readTextFile(joinRepoPath(path, filePath));
+      const content = await api.readRepoFileText(path, filePath);
       const sections = parseConflictSections(content);
       setPreview({ file: filePath, sections, choices: sections.map(() => "both") });
     } catch (e) {
@@ -194,7 +203,7 @@ export const ConflictResolver = memo(function ConflictResolver({
     setResolving(preview.file);
     try {
       const content = resolveConflictSections(preview.sections, preview.choices);
-      await writeTextFile(joinRepoPath(path, preview.file), content);
+      await api.writeRepoFileText(path, preview.file, content);
       await api.gitStageFile(path, preview.file);
       setConflicts((prev) => prev.filter((f) => f !== preview.file));
       onSuccess(t("conflict.resolvedHunks", { file: preview.file }));
@@ -210,17 +219,45 @@ export const ConflictResolver = memo(function ConflictResolver({
   const handleAbort = useCallback(async () => {
     setLoading(true);
     try {
-      await api.gitAbortMerge(path);
+      // Abort must target the operation that actually produced the conflicts.
+      if (opState === "cherry_pick") await api.gitAbortCherryPick(path);
+      else if (opState === "revert") await api.gitRevertAbort(path);
+      else if (opState === "rebase") await api.gitRebaseAbort(path);
+      else await api.gitAbortMerge(path);
       setConflicts([]);
       setPreview(null);
       onSuccess(t("conflict.mergedAborted"));
       onRefresh();
+      onComplete?.();
     } catch (e) {
       onError(parseError(e));
     } finally {
       setLoading(false);
     }
-  }, [path, onSuccess, onError, onRefresh]);
+  }, [path, opState, onSuccess, onError, onRefresh, onComplete]);
+
+  // Finish the in-flight operation once every conflict has been resolved and
+  // staged. Without this the app could never complete its own conflicted merge.
+  const handleContinue = useCallback(async () => {
+    setLoading(true);
+    try {
+      if (opState === "cherry_pick") await api.gitCherryPickContinue(path);
+      else if (opState === "revert") await api.gitRevertContinue(path);
+      else if (opState === "rebase") await api.gitRebaseContinue(path);
+      else await api.gitMergeContinue(path);
+      setConflicts([]);
+      setPreview(null);
+      onSuccess("Operation continued");
+      onRefresh();
+      onComplete?.();
+    } catch (e) {
+      onError(parseError(e));
+      // Reload: a continue may have stopped on the next commit's conflicts.
+      await loadConflicts();
+    } finally {
+      setLoading(false);
+    }
+  }, [path, opState, onSuccess, onError, onRefresh, onComplete, loadConflicts]);
 
   if (conflicts.length === 0) return null;
 
@@ -230,13 +267,22 @@ export const ConflictResolver = memo(function ConflictResolver({
         <h4 className="text-xs font-semibold text-red-700 dark:text-red-300">
           ⚠ {conflicts.length} conflict{conflicts.length !== 1 ? "s" : ""} to resolve
         </h4>
-        <button
-          onClick={handleAbort}
-          disabled={loading}
-          className="text-xs text-red-500 hover:text-red-700 dark:hover:text-red-300"
-        >
-          {loading ? "Aborting..." : "Abort Merge"}
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={handleContinue}
+            disabled={loading || resolving !== null}
+            className="text-xs text-green-600 hover:text-green-800 dark:text-green-400 dark:hover:text-green-300 disabled:opacity-50"
+          >
+            {loading ? "Working..." : "Continue"}
+          </button>
+          <button
+            onClick={handleAbort}
+            disabled={loading}
+            className="text-xs text-red-500 hover:text-red-700 dark:hover:text-red-300"
+          >
+            {loading ? "Aborting..." : "Abort Merge"}
+          </button>
+        </div>
       </div>
       <div className="space-y-1">
         {conflicts.map((f) => (
